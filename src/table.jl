@@ -2312,6 +2312,7 @@ Tables.columnnames(s::Stream) = Symbol[c.name for c in getfield(s, :plan).bound.
 
 DataAPI.ncol(s::Stream) = length(Tables.columnnames(s))
 function DataAPI.nrow(s::Stream)
+    _checkstream(s)
     src = s.src
     scan = getfield(s, :scan)
     scan === nothing ||

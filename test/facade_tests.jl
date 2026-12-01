@@ -748,6 +748,9 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
                 @test DataAPI.nrow(st) == 80_000
                 @test length(log.requests) == n + length(parts)
                 @test maximum(last, log.requests[(n + 1):end]) < 1_000
+                Arrow.release!(st)
+                @test_throws InvalidStateException DataAPI.nrow(st)
+                @test length(log.requests) == n + length(parts)
             else
                 # A second pass starts over.
                 @test length(log.requests) > n
