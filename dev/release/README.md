@@ -108,7 +108,21 @@ Open that commit on GitHub and post:
 @JuliaRegistrator register
 ```
 
-JuliaRegistrator will respond saying it has opened a pull request to the General registry and under normal circumstances, will be merged automatically.
+For a breaking release, include release notes in the same comment so General
+can auto-merge the registration. For example, the Arrow 3.0 comment can read:
+
+```markdown
+@JuliaRegistrator register
+
+Release notes:
+
+Breaking changes include a Julia 1.10 minimum, new column value types, and the
+removal of `convert=false`. See the migration guide for replacement calls.
+```
+
+Link to the migration guide at the approved commit. JuliaRegistrator will open
+a pull request in General. See the [registry's release notes
+guidelines](https://juliaregistries.github.io/RegistryCI.jl/stable/guidelines/#Providing-and-updating-release-notes).
 
 When releasing a new ArrowTypes version from this candidate, post a second
 comment on the same approved commit:
