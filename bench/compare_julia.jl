@@ -155,7 +155,7 @@ function main(workdir, label)
         LOAD_SECONDS,
     )
     images = filter(
-        path -> occursin("/compiled/", path) && basename(dirname(path)) == "Arrow",
+        path -> "compiled" in splitpath(path) && basename(dirname(path)) == "Arrow",
         Libdl.dllist(),
     )
     println("loaded_arrow_image_bytes=", sum(filesize, images; init=0))
