@@ -311,6 +311,23 @@ end
         end
     end
 
+    @testset "empty list views in integration JSON" begin
+        AJ = CS.ArrowJSON
+        AC = CS.ArrowCore
+        dictionaries = Dict{Int64,AC.ArrayData}()
+        ids = IdDict{AC.Field,Int64}()
+        empty = CS.JSON.parse("""{"name":"item","count":0,"VALIDITY":[],"DATA":[]}""")
+        child = AC.Field("item", AC.IntType(32, true))
+        view =
+            CS.JSON.parse("""{"name":"xs","count":0,"VALIDITY":[],"OFFSET":[],"SIZE":[]}""")
+        view["children"] = [empty]
+        for wide in (false, true)
+            field = AC.Field("xs", AC.ListViewType(wide); children=[child])
+            data = AJ.fromjsoncolumn(field, view, dictionaries, ids)
+            @test AJ.tojsoncolumn(field, data) == view
+        end
+    end
+
     @testset "decimal256 integration JSON" begin
         AJ = CS.ArrowJSON
         AC = CS.ArrowCore

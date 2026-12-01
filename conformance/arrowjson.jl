@@ -222,6 +222,10 @@ end
 _hex(bytes) = uppercase(bytes2hex(bytes))
 _unhex(s::AbstractString) = hex2bytes(s)
 _i64(x) = x isa AbstractString ? parse(Int64, x) : Int64(x)
+function _offsetbuffer(values, large::Bool)
+    T = large ? Int64 : Int32
+    return AC._databuffer(T[_i64(x) for x in values])
+end
 
 function _validity(col, n::Int)
     v = get(col, "VALIDITY", nothing)
@@ -390,12 +394,11 @@ function fromjsoncolumn(
         end
         return ArrayData(t, n, [validity, AC._databuffer(bytes)]; nullcount=nulls)
     elseif t isa Utf8Type || t isa BinaryType
-        offs = [_i64(x) for x in col["OFFSET"]]
         bytes = UInt8[]
         for x in data
             append!(bytes, t isa Utf8Type ? codeunits(String(x)) : _unhex(x))
         end
-        offbuf = t.large ? AC._databuffer(Int64.(offs)) : AC._databuffer(Int32.(offs))
+        offbuf = _offsetbuffer(col["OFFSET"], t.large)
         return ArrayData(t, n, [validity, offbuf, AC._databuffer(bytes)]; nullcount=nulls)
     elseif t isa ViewType
         views = UInt8[]
@@ -422,17 +425,12 @@ function fromjsoncolumn(
         end
         return ArrayData(t, n, bufs; nullcount=nulls)
     elseif t isa ListType || t isa MapType
-        offs = [_i64(x) for x in col["OFFSET"]]
-        offbuf =
-            (t isa ListType && t.large) ? AC._databuffer(Int64.(offs)) :
-            AC._databuffer(Int32.(offs))
+        offbuf = _offsetbuffer(col["OFFSET"], t isa ListType && t.large)
         child = fromjsoncolumn(f.children[1], col["children"][1], dicts, dictids)
         return ArrayData(t, n, [validity, offbuf]; children=[child], nullcount=nulls)
     elseif t isa ListViewType
-        offs = [_i64(x) for x in col["OFFSET"]]
-        sizes = [_i64(x) for x in col["SIZE"]]
-        ob = t.large ? AC._databuffer(Int64.(offs)) : AC._databuffer(Int32.(offs))
-        sb = t.large ? AC._databuffer(Int64.(sizes)) : AC._databuffer(Int32.(sizes))
+        ob = _offsetbuffer(col["OFFSET"], t.large)
+        sb = _offsetbuffer(col["SIZE"], t.large)
         child = fromjsoncolumn(f.children[1], col["children"][1], dicts, dictids)
         return ArrayData(t, n, [validity, ob, sb]; children=[child], nullcount=nulls)
     elseif t isa FixedSizeListType
