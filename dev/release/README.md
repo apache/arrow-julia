@@ -95,7 +95,14 @@ $ dev/release/release.sh 2.2.1 1
 
 Add the release to ASF's report database via [Apache Committee Report Helper](https://reporter.apache.org/addrelease.html?arrow).
 
-To publish the release to the Julia General registry, navigate to the GitHub commit where the project version was incremented in the Project.toml file (step 2 above), then post a comment on the commit with the following:
+To register the source approved by the PMC, resolve the approved RC tag to its
+commit. For example, for version 3.0.0 RC2 run:
+
+```console
+$ git rev-parse 'v3.0.0-rc2^{commit}'
+```
+
+Open that commit on GitHub and post:
 
 ```markdown
 @JuliaRegistrator register
@@ -103,7 +110,8 @@ To publish the release to the Julia General registry, navigate to the GitHub com
 
 JuliaRegistrator will respond saying it has opened a pull request to the General registry and under normal circumstances, will be merged automatically.
 
-If ArrowTypes is also registered, we also need to post a comment on the commit with the following:
+When releasing a new ArrowTypes version from this candidate, post a second
+comment on the same approved commit:
 
 ```markdown
 @JuliaRegistrator register subdir=src/ArrowTypes
