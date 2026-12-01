@@ -116,6 +116,9 @@ These fail with a `ValidationError`, or an `ArgumentError` when writing:
 - Big-endian IPC data.
 - Metadata versions before V4, and the pre-1.0 experimental compression that predates
   the format's body compression.
+- V4 dense or sparse unions with nulls in the union's own validity bitmap. When
+  exporting from the original producer, encode each null in the selected child
+  array. Arrow reads that representation in both V4 and V5.
 - Appending to a file-format file; append to the stream format or use an `Arrow.Writer`.
 - Writing a `BigInt`, an `@enum`, a multidimensional array, or another type with no Arrow
   type: convert it, or map it with ArrowTypes ([Custom types](@ref)).
