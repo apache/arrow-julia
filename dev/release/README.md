@@ -22,7 +22,7 @@
 ## Overview
 
   1. Test the revision to be released
-  2. Increment version number in `Project.toml`
+  2. Set `Project.toml` to the release version (for example, `3.0.0`) and commit the change
   3. Prepare RC and vote (detailed later)
   4. Publish (detailed later)
 
@@ -92,6 +92,8 @@ Here is an example to release 2.2.1 RC1:
 ```console
 $ dev/release/release.sh 2.2.1 1
 ```
+
+Publishing removes superseded RCs for the version just released and older stable Julia releases from the distribution directory. Other versions undergoing a vote and published versions newer than a backport stay available.
 
 Add the release to ASF's report database via [Apache Committee Report Helper](https://reporter.apache.org/addrelease.html?arrow).
 
