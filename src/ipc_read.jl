@@ -173,6 +173,14 @@ function _boundbudget!(budget::AllocationBudget, limits::Limits, nbytes::Integer
     end
 end
 
+"Extend a serial import's allowance to cover the known total input size."
+function _allowinput!(budget::AllocationBudget, limits::Limits, nbytes::Integer)
+    new = _readlimit(limits, nbytes)
+    old = @atomic budget.limit
+    new > old && _setlimit!(budget, old, new)
+    return nothing
+end
+
 "Raise the allowance as if `extra` more input bytes had been read, up to the cap."
 function _grow!(budget::AllocationBudget, extra::Int64)
     (budget.ratio > 0 && extra > 0) || return nothing

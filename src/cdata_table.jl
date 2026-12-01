@@ -81,16 +81,6 @@ _databytes(d::AC.ArrayData) =
     sum(_databytes, d.children; init=Int64(0)) +
     (d.dictionary === nothing ? Int64(0) : _databytes(d.dictionary))
 
-# An eager C import learns its total input size as batches arrive. Keep the
-# bytes already charged when increasing the allowance for the new total.
-function _cinputsize!(budget, limits, previous, batch)
-    n = AC.checked_add(previous, _databytes(batch))
-    new = _readlimit(limits, n)
-    old = @atomic budget.limit
-    new > old && _setlimit!(budget, old, new)
-    return n
-end
-
 # Release the batches of a failed import; a batch without columns has nothing to hold.
 function _releasebatches!(batches)
     for b in batches
@@ -122,7 +112,7 @@ function Table(sp::Ptr{CArrowSchema}, ap::Ptr{CArrowArray}; kw...)
     try
         sch = _cbatchschema(f)
         b = _cbatch(sch, d)
-        _cinputsize!(c.allocations, limits, Int64(0), b)
+        _allowinput!(c.allocations, limits, _databytes(b))
         return _ctable(sch, AC.RecordBatch[b], stringtype, ntasks, limits, c.allocations)
     catch
         release!(d.owner::ForeignOwner)
@@ -149,7 +139,8 @@ function Table(p::Ptr{CArrowArrayStream}; kw...)
     try
         while (b = _nextcbatch!(s, _CImportBudget(limits, c.allocations))) !== nothing
             push!(batches, b)
-            inputbytes = _cinputsize!(c.allocations, limits, inputbytes, b)
+            inputbytes = AC.checked_add(inputbytes, _databytes(b))
+            _allowinput!(c.allocations, limits, inputbytes)
         end
         return _ctable(s.schema, batches, stringtype, ntasks, limits, c.allocations)
     catch

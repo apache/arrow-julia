@@ -1227,9 +1227,7 @@ function _readbody!(m::_IOMessages{_SourceIO}, bodylen::Int64, budget)
     bodylen <= io.sf.len - io.pos ||
         throw(ValidationError("truncated body: need $bodylen bytes at byte $(m.pos)"))
     # The source length backs this frame. Size its allowance before reserving the body.
-    old = @atomic budget.limit
-    new = _readlimit(io.sf.limits, bodylen)
-    new > old && _setlimit!(budget, old, new)
+    _allowinput!(budget, io.sf.limits, bodylen)
     _chargevector!(budget, UInt8, bodylen, "ranged stream body")
     return _readbytes!(m, bodylen, budget)::Vector{UInt8}
 end
