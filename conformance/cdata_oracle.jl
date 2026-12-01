@@ -223,7 +223,7 @@ nested = pa.DictionaryArray.from_arrays(pa.array([1, 0, 1]), inner)
                 out.validate(full=true)
                 pyconvert(Bool, out.type.equals(input.type)) ||
                     error("dictionary schema changed")
-                pyconvert(Vector{Int}, out.to_pylist()) == [10, 20, 10] ||
+                pyeq(Bool, out.to_pylist(), pylist((10, 20, 10))) ||
                     error("dictionary values changed")
                 PythonCall.pydel!(out)
             end
@@ -250,7 +250,7 @@ nested = pa.DictionaryArray.from_arrays(pa.array([1, 0, 1]), inner)
             filter=dataset.field("x").__gt__(4090),
             use_threads=true,
         ).to_table()
-        pyconvert(Vector{Int}, selected.column("x").to_pylist()) == collect(4091:4096) ||
+        pyeq(Bool, selected.column("x").to_pylist(), pylist(4091:4096)) ||
             error("native worker scan returned different values")
         return nothing
     end
