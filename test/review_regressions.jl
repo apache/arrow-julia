@@ -219,18 +219,24 @@ end
         end
         @test collect(DataAPI.refarray(t.x)) == [1, 2]
     end
-    data = bytes((x=Arrow.DictEncode(U[1, 1.0]),))
-    t = Arrow.Table(data)
-    io = IOBuffer()
-    serialize(io, t)
-    for v in (
-        copy(t.x),
-        copy(t).x,
-        Arrow.read(data, Tables.columntable).x,
-        deserialize(seekstart(io)).x,
+    for (values, getvalue) in (
+        (U[1, 1.0], identity),
+        ([Dict{String,U}("a" => x) for x in U[1, 1.0]], row -> row["a"]),
+        ([Dict{U,String}(x => "a") for x in U[1, 1.0]], row -> only(keys(row))),
     )
-        @test v[1] === Int64(1)
-        @test v[2] === Float64(1)
+        data = bytes((x=Arrow.DictEncode(values),))
+        t = Arrow.Table(data)
+        io = IOBuffer()
+        serialize(io, t)
+        for v in (
+            copy(t.x),
+            copy(t).x,
+            Arrow.read(data, Tables.columntable).x,
+            deserialize(seekstart(io)).x,
+        )
+            @test getvalue(v[1]) === Int64(1)
+            @test getvalue(v[2]) === Float64(1)
+        end
     end
 end
 

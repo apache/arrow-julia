@@ -3888,8 +3888,9 @@ function _samecategory(a, b)
     a === b && return true
     typeof(a) === typeof(b) || return false
     a isa Base.IEEEFloat && return false  # === compares the stored bits.
-    if a isa Union{AbstractArray,Tuple,NamedTuple,Pair}
+    if a isa Union{AbstractArray,AbstractDict,Tuple,NamedTuple,Pair}
         a isa AbstractArray && axes(a) != axes(b) && return false
+        a isa AbstractDict && length(a) != length(b) && return false
         return all(_samecategory(x, y) for (x, y) in zip(a, b))
     end
     return isequal(a, b)
