@@ -22,7 +22,7 @@
 ## Overview
 
   1. Test the revision to be released
-  2. Increment version number in `Project.toml`
+  2. Set `Project.toml` to the release version (for example, `3.0.0`) and commit the change
   3. Prepare RC and vote (detailed later)
   4. Publish (detailed later)
 
@@ -44,6 +44,12 @@ $ dev/release/release_rc.sh 1
 ```
 
 The argument of `release_rc.sh` is the RC number. If RC1 has a problem, we'll increment the RC number such as RC2, RC3 and so on.
+
+Keep the vote open for at least 72 hours. A release requires at least three
+binding `+1` votes from PMC members and more binding positive votes than
+binding negative votes. See the [ASF voting
+rules](https://www.apache.org/foundation/voting.html) and the [Arrow release
+guide](https://arrow.apache.org/docs/dev/developers/release.html).
 
 Requirements to run `release_rc.sh`:
 
@@ -87,21 +93,47 @@ Here is an example to release 2.2.1 RC1:
 $ dev/release/release.sh 2.2.1 1
 ```
 
+Publishing removes superseded RCs for the version just released and older stable Julia releases from the distribution directory. Other versions undergoing a vote and published versions newer than a backport stay available.
+
 Add the release to ASF's report database via [Apache Committee Report Helper](https://reporter.apache.org/addrelease.html?arrow).
 
-To publish the release to the Julia General registry, navigate to the GitHub commit where the project version was incremented in the Project.toml file (step 2 above), then post a comment on the commit with the following:
+To register the source approved by the PMC, resolve the approved RC tag to its
+commit. For example, for version 3.0.0 RC2 run:
+
+```console
+$ git rev-parse 'v3.0.0-rc2^{commit}'
+```
+
+Open that commit on GitHub and post:
 
 ```markdown
 @JuliaRegistrator register
 ```
 
-JuliaRegistrator will respond saying it has opened a pull request to the General registry and under normal circumstances, will be merged automatically.
+For a breaking release, include release notes in the same comment so General
+can auto-merge the registration. For example, the Arrow 3.0 comment can read:
 
-If ArrowTypes is also registered, we also need to post a comment on the commit with the following:
+```markdown
+@JuliaRegistrator register
+
+Release notes:
+
+Breaking changes include a Julia 1.10 minimum, new column value types, and the
+removal of `convert=false`. See the migration guide for replacement calls.
+```
+
+Link to the migration guide at the approved commit. JuliaRegistrator will open
+a pull request in General. See the [registry's release notes
+guidelines](https://juliaregistries.github.io/RegistryCI.jl/stable/guidelines/#Providing-and-updating-release-notes).
+
+When releasing a new ArrowTypes version from this candidate, post a second
+comment on the same approved commit:
 
 ```markdown
 @JuliaRegistrator register subdir=src/ArrowTypes
 ```
+
+DataStrings is registered separately in [JuliaData/DataStrings.jl](https://github.com/JuliaData/DataStrings.jl).
 
 ### Verify
 

@@ -17,7 +17,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-set -eu
+set -euo pipefail
 
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE_TOP_DIR="$(cd "${SOURCE_DIR}/../../" && pwd)"
@@ -29,6 +29,10 @@ if [ "$#" -ne 1 ]; then
 fi
 
 rc=$1
+if ! [[ ${rc} =~ ^[1-9][0-9]*$ ]]; then
+  echo "RC must be a positive integer." >&2
+  exit 1
+fi
 
 : ${RELEASE_DEFAULT:=1}
 : ${RELEASE_CLEANUP:=${RELEASE_DEFAULT}}
@@ -54,9 +58,13 @@ if [ ${RELEASE_PULL} -gt 0 ]; then
   git pull --rebase --prune
 fi
 
-version=$(grep -o '^version = ".*"' "Project.toml" | \
-            sed -e 's/^version = "//' \
-                -e 's/"$//')
+version=$(git show HEAD:Project.toml | sed -n 's/^version = "\([^"]*\)"$/\1/p')
+
+if (( RELEASE_PUSH_TAG > 0 || RELEASE_SIGN > 0 || RELEASE_UPLOAD > 0 )) &&
+   ! [[ ${version} =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]; then
+  echo "Set Project.toml to the release version before publishing an RC (found ${version})." >&2
+  exit 1
+fi
 
 rc_tag="v${version}-rc${rc}"
 echo "Tagging for RC: ${rc_tag}"
@@ -136,7 +144,7 @@ The source release rc${rc} is hosted at [2].
 Please download, verify checksums and signatures, run the unit tests,
 and vote on the release. See [3] for how to validate a release candidate.
 
-The vote will be open for at least 24 hours.
+The vote will be open for at least 72 hours.
 
 [ ] +1 Release this as Apache Arrow Julia ${version}
 [ ] +0

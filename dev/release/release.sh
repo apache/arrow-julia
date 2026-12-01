@@ -17,7 +17,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-set -eu
+set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
   echo "Usage: $0 <version> <rc>"
@@ -27,6 +27,10 @@ fi
 
 version=$1
 rc=$2
+if ! [[ ${version} =~ ^[0-9]+[.][0-9]+[.][0-9]+$ && ${rc} =~ ^[1-9][0-9]*$ ]]; then
+  echo "Expected a numeric release version (X.Y.Z) and a positive RC number." >&2
+  exit 1
+fi
 
 rc_id="apache-arrow-julia-${version}-rc${rc}"
 release_id="arrow-julia-${version}"
@@ -37,34 +41,31 @@ svn \
   https://dist.apache.org/repos/dist/dev/arrow/${rc_id} \
   https://dist.apache.org/repos/dist/release/arrow/${release_id}
 
-echo "Remove all RCs"
-old_rcs=$(
-  svn ls https://dist.apache.org/repos/dist/dev/arrow/ | \
-  grep -E '^apache-arrow-julia-' | \
-  sort --version-sort --reverse
-)
-for old_rc in $old_rcs; do
+echo "Remove superseded RCs for ${version}"
+rc_pattern="^apache-arrow-julia-${version//./[.]}-rc[1-9][0-9]*/$"
+dev_entries=$(svn ls https://dist.apache.org/repos/dist/dev/arrow/)
+while IFS= read -r old_rc; do
+  [[ ${old_rc} =~ ${rc_pattern} ]] || continue
   echo "Remove RC ${old_rc}"
   svn \
     delete \
     -m "Remove old Apache Arrow Julia RC: ${old_rc}" \
     https://dist.apache.org/repos/dist/dev/arrow/${old_rc}
-done
+done <<< "${dev_entries}"
 
-echo "Keep only the latest versions"
-old_releases=$(
-  svn ls https://dist.apache.org/repos/dist/release/arrow/ | \
-  grep -E '^arrow-julia-' | \
-  sort --version-sort --reverse | \
-  tail -n +2
-)
-for old_release_version in $old_releases; do
+echo "Remove older releases"
+release_entries=$(svn ls https://dist.apache.org/repos/dist/release/arrow/)
+# Include the cutoff explicitly so incomplete listings cannot select newer versions.
+sorted_entries=$(printf '%s\n' "${release_entries}" "${release_id}/" | sort --version-sort)
+while IFS= read -r old_release_version; do
+  [[ ${old_release_version} == "${release_id}/" ]] && break
+  [[ ${old_release_version} =~ ^arrow-julia-[0-9]+[.][0-9]+[.][0-9]+/$ ]] || continue
   echo "Remove old release ${old_release_version}"
   svn \
     delete \
     -m "Remove old Apache Arrow Julia release: ${old_release_version}" \
     https://dist.apache.org/repos/dist/release/arrow/${old_release_version}
-done
+done <<< "${sorted_entries}"
 
 echo "Success! The release is available here:"
 echo "  https://dist.apache.org/repos/dist/release/arrow/${release_id}"
