@@ -4286,9 +4286,9 @@ end
         ArrowTypesTestCollidingMapKey(1) => Int32(10),
         ArrowTypesTestCollidingMapKey(2) => Int32(20),
     )
-    for outputfile in (false, true)
+    for outputfile in (false, true), row in (collisionrow, collect(collisionrow))
         err = try
-            arrowtypes_test_bytes((value=[collisionrow],); file=outputfile)
+            arrowtypes_test_bytes((value=[row],); file=outputfile)
             nothing
         catch exception
             exception

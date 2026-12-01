@@ -242,6 +242,12 @@ end
     @test length(dup.m[1]) == 2 && dup.m[1]["k"] == 2
     @test copy(dup.m)[1] == Dict("k" => 2)
     @test only(roundtrip(dup).m) == ["k" => 1, "k" => 2]
+    symbols = [:k => 1, :k => 2]
+    withsymbols = Arrow.Table(take!(Arrow.tobuffer((m=[symbols],))))
+    for src in (withsymbols, roundtrip(withsymbols))
+        rewritten = Arrow.Table(take!(Arrow.tobuffer(src)))
+        @test collect(only(rewritten.m)) == symbols
+    end
     repeated = Arrow.Table(take!(Arrow.tobuffer((s=[(m=["k" => 1, "k" => 2],)],))))
     @test only(roundtrip(repeated).s).m == ["k" => 1, "k" => 2]
 end

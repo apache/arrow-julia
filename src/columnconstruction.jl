@@ -961,11 +961,9 @@ function _mappart(spec, v::AbstractVector, context)
     # Distinct keys that an ArrowTypes mapping stores alike would read back as
     # repeated keys of one row. Keys stored as themselves keep a row's
     # repeated keys, which Arrow maps (and `Arrow.MapValue` rows) allow.
-    keyspec = _entryspec(spec, 1, "key")
-    (
-        R <: AbstractDict && _writerneedstype!(context, KK) ||
-        keyspec isa AC.Field && _arrowtypesextension(keyspec) !== nothing
-    ) && _validatemapphysicalkeys(name, kf, kd, offsets)
+    if _writerneedstype!(context, KK) || _arrowtypesextension(kf) !== nothing
+        _validatemapphysicalkeys(name, kf, kd, entries, offsets)
+    end
     return _mapcolumn(spec, v, offsets, validity, nc, length(entries), kf, kd, vf, vd)
 end
 
@@ -3548,18 +3546,22 @@ function _validatemapphysicalkeys(
     name::String,
     keyfield::AC.Field,
     keydata::AC.ArrayData,
+    entries,
     offsets,
 )
     for row = 1:(length(offsets) - 1)
-        seen = Set{Any}()
+        seen = Dict{Any,Int}()
         for index = (Int(offsets[row]) + 1):Int(offsets[row + 1])
             key = _storedkey(keyfield, keydata, Int64(index))
-            key in seen && throw(
-                ArgumentError(
-                    "column $name row $row has duplicate physical Map key storage",
-                ),
-            )
-            push!(seen, key)
+            previous = get!(seen, key, index)
+            if previous != index &&
+               !_samecategory(first(entries[previous]), first(entries[index]))
+                throw(
+                    ArgumentError(
+                        "column $name row $row has duplicate physical Map key storage",
+                    ),
+                )
+            end
         end
     end
     return nothing
