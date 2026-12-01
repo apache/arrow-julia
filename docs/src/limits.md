@@ -79,6 +79,10 @@ file declares without the bytes to back them fail before memory is reserved for 
 Data that expands much further than its bytes, such as long runs or a heavily repeated
 dictionary value, can need a larger `max_allocation_ratio`.
 
+For `Arrow.Stream(io)`, set `max_body_bytes` to bound the encoded input body read
+from the `IO`. The allocation allowance applies to framing and decoding that input.
+For a byte-range source it also covers the buffers fetched and retained by the reader.
+
 ```@example limits
 try
     Arrow.Table(bytes; limits=Arrow.Limits(max_array_length=1_000))
