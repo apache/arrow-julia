@@ -25,14 +25,11 @@
 #     stream) carries in `private_data` a pointer to one malloc'd count of the
 #     nodes the consumer has not released. A release callback releases the
 #     children and dictionary still in place, marks the node released, and
-#     counts it off. It takes no lock, allocates nothing, and touches no Julia
-#     object, because consumers call it from their own threads and from inside
-#     GC finalizers. The Julia side keeps each export's roots (the columns,
-#     whose regions keep the buffers alive) and mallocs in `EXPORTS` until the
-#     count reaches zero; later exports or garbage collections free them.
-#     `to_c_data`'s two top-level structs, the only memory Arrow.jl allocates
-#     that a consumer can read after releasing it, are freed by the first reap
-#     at least 10 ms after the rest.
+#     counts it off. Exported callbacks run on Julia-managed threads, including
+#     from GC finalizers. Each export's roots and native allocations stay in
+#     `EXPORTS` until its count reaches zero, when a later reap can free them.
+#     Callers own the base structs and free any allocated by `to_c_data` with
+#     `free_c_data!` after the consumer has finished accessing their addresses.
 #
 #   * Import: the moved ArrowArray becomes ONE ForeignOwner shared by every
 #     child/dictionary BufferSlice (a single release for the whole tree).
@@ -848,11 +845,11 @@ end
 
 _CImportBudget(::Nothing) =
     _CImportBudget(nothing, nothing, 1_000_000, typemax(Int64), typemax(Int64))
-function _CImportBudget(limits)
+function _CImportBudget(limits, allocations=_readbudget(limits, 0))
     _validatelimits(limits)
     return _CImportBudget(
         limits,
-        _readbudget(limits, 0),
+        allocations,
         limits.max_metadata_objects,
         limits.max_metadata_bytes,
         limits.max_body_bytes,
@@ -901,13 +898,15 @@ trusted to get right, as the interface cannot check them; the column is then val
 as an IPC read is. Pass `limits=Arrow.Limits(...)` to bound the declared extents and
 schema resources. A failed import releases the array.
 """
-function from_c_data(sp::Ptr{CArrowSchema}, ap::Ptr{CArrowArray}; limits=nothing)
+from_c_data(sp::Ptr{CArrowSchema}, ap::Ptr{CArrowArray}; limits=nothing) =
+    _from_c_data(sp, ap, _CImportBudget(limits))
+
+function _from_c_data(sp::Ptr{CArrowSchema}, ap::Ptr{CArrowArray}, c::_CImportBudget)
     sp == C_NULL && throw(ArgumentError("ArrowSchema pointer is NULL"))
     ap == C_NULL && throw(ArgumentError("ArrowArray pointer is NULL"))
     sch = unsafe_load(sp)
     (sch.release == C_NULL || unsafe_load(ap).release == C_NULL) &&
         throw(ArgumentError("cannot import a released structure"))
-    c = _CImportBudget(limits)
     owner = _moveowner(ap)
     f = try
         _preflight_schema(sch, c)

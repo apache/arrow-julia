@@ -302,6 +302,10 @@ end
 end
 
 @testset "C import limits apply to arrays and streams" begin
+    _, data = AC.fromjulia_dict("d", ["one", "two"], [0])
+    # The read allowance covers both the indices and the dictionary's buffers.
+    ownbytes(d) = sum(b -> b.len, d.buffers)
+    @test Arrow._databytes(data) == ownbytes(data) + ownbytes(data.dictionary)
     for limits in (
         Arrow.Limits(max_array_length=1),
         Arrow.Limits(max_buffer_bytes=1),
@@ -324,6 +328,28 @@ end
             Arrow.export_stream!(ptr, tbl)
             @test_throws Arrow.ValidationError Arrow.Table(ptr; limits)
             @test str[].release == C_NULL
+        end
+    end
+end
+
+@testset "Eager C streams share their read allowance across batches" begin
+    data = (x=collect(1:200),)
+    limits = Arrow.Limits(max_total_allocated_bytes=20_000)
+    stream = Ref{Arrow.CArrowArrayStream}()
+    GC.@preserve stream begin
+        p = Base.unsafe_convert(Ptr{Arrow.CArrowArrayStream}, stream)
+        Arrow.export_stream!(p, data; batchsize=1)
+        source = Arrow._stream_state(p)
+        @test_throws Arrow.AllocationLimitError Arrow.Table(p; limits)
+        @test 0 < source.nextindex - 1 < length(data.x)
+        @test stream[].release == C_NULL
+
+        Arrow.export_stream!(p, data; batchsize=1)
+        batches = Arrow.Stream(p; limits)
+        try
+            @test sum(b -> length(b.x), batches) == length(data.x)
+        finally
+            Arrow.release!(batches)
         end
     end
 end

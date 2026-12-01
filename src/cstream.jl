@@ -332,7 +332,10 @@ end
 
 # Import a C stream: take over the stream, marking the struct at `sp` released,
 # and read its schema, whose fields are the batches' columns.
-function from_c_stream(sp::Ptr{CArrowArrayStream}; limits::Limits=Limits())
+from_c_stream(sp::Ptr{CArrowArrayStream}; limits::Limits=Limits()) =
+    _from_c_stream(sp, _CImportBudget(limits))
+
+function _from_c_stream(sp::Ptr{CArrowArrayStream}, c::_CImportBudget)
     sp == C_NULL && throw(ArgumentError("ArrowArrayStream pointer is NULL"))
     stream = unsafe_load(sp)
     stream.release == C_NULL && throw(ArgumentError("cannot import a released stream"))
@@ -343,7 +346,6 @@ function from_c_stream(sp::Ptr{CArrowArrayStream}; limits::Limits=Limits())
     ) && throw(ArgumentError("C stream is missing required callbacks"))
     owner = _movestream(sp)
     try
-        c = _CImportBudget(limits)
         out = _zeroed(CArrowSchema)
         status = GC.@preserve owner out ccall(
             unsafe_load(owner.block).get_schema,
@@ -362,14 +364,16 @@ function from_c_stream(sp::Ptr{CArrowArrayStream}; limits::Limits=Limits())
         end
         schema = _cbatchschema(batchfield)
         _validate_stream_schema(schema)
-        return ImportedStream(owner, batchfield, schema, limits, 0, false, false)
+        return ImportedStream(owner, batchfield, schema, c.limits, 0, false, false)
     catch
         release!(owner)
         rethrow()
     end
 end
 
-function AC.nextbatch!(s::ImportedStream)
+AC.nextbatch!(s::ImportedStream) = _nextcbatch!(s, _CImportBudget(s.limits))
+
+function _nextcbatch!(s::ImportedStream, c::_CImportBudget)
     _claimstreamcall!(s)
     try
         # Fail closed on a released stream even when it already ended: release
@@ -395,7 +399,7 @@ function AC.nextbatch!(s::ImportedStream)
             _checkmessagecount(s.batchesread, s.limits)
         end
         owner = GC.@preserve out _moveowner(Base.unsafe_convert(Ptr{CArrowArray}, out))
-        d = _importarray(s.batchfield, owner, _CImportBudget(s.limits))
+        d = _importarray(s.batchfield, owner, c)
         try
             batch = _cbatch(s.schema, d)
             s.batchesread += 1

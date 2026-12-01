@@ -50,8 +50,8 @@ function _ctable(
     stringtype,
     ntasks,
     limits,
+    budget,
 )
-    budget = _readbudget(limits, sum(_databytes, batches; init=Int64(0)))
     fields = collect(AC.Field, sch.fields)
     plan = _ScanPlan(Tables.Scan(), fields, budget)
     ctx = _ScanContext(_ViewContext(stringtype, budget), _ArrowTypesContext(budget=budget))
@@ -78,7 +78,18 @@ _importdecoder(fields, limits) =
 _databytes(b::AC.RecordBatch) = sum(_databytes, b.columns; init=Int64(0))
 _databytes(d::AC.ArrayData) =
     sum(x -> Int64(x.len), d.buffers; init=Int64(0)) +
-    sum(_databytes, d.children; init=Int64(0))
+    sum(_databytes, d.children; init=Int64(0)) +
+    (d.dictionary === nothing ? Int64(0) : _databytes(d.dictionary))
+
+# An eager C import learns its total input size as batches arrive. Keep the
+# bytes already charged when increasing the allowance for the new total.
+function _cinputsize!(budget, limits, previous, batch)
+    n = AC.checked_add(previous, _databytes(batch))
+    new = _readlimit(limits, n)
+    old = @atomic budget.limit
+    new > old && _setlimit!(budget, old, new)
+    return n
+end
 
 # Release the batches of a failed import; a batch without columns has nothing to hold.
 function _releasebatches!(batches)
@@ -106,11 +117,13 @@ producer's `release` callback runs once the table and its columns are garbage co
 """
 function Table(sp::Ptr{CArrowSchema}, ap::Ptr{CArrowArray}; kw...)
     stringtype, ntasks, limits = _creadargs(; kw...)
-    f, d = from_c_data(sp, ap; limits)
+    c = _CImportBudget(limits)
+    f, d = _from_c_data(sp, ap, c)
     try
         sch = _cbatchschema(f)
         b = _cbatch(sch, d)
-        return _ctable(sch, AC.RecordBatch[b], stringtype, ntasks, limits)
+        _cinputsize!(c.allocations, limits, Int64(0), b)
+        return _ctable(sch, AC.RecordBatch[b], stringtype, ntasks, limits, c.allocations)
     catch
         release!(d.owner::ForeignOwner)
         rethrow()
@@ -129,13 +142,16 @@ as an IPC read's do; fixed-width values stay in the producer's memory, which its
 """
 function Table(p::Ptr{CArrowArrayStream}; kw...)
     stringtype, ntasks, limits = _creadargs(; kw...)
-    s = from_c_stream(p; limits)
+    c = _CImportBudget(limits)
+    s = _from_c_stream(p, c)
     batches = AC.RecordBatch[]
+    inputbytes = Int64(0)
     try
-        while (b = AC.nextbatch!(s)) !== nothing
+        while (b = _nextcbatch!(s, _CImportBudget(limits, c.allocations))) !== nothing
             push!(batches, b)
+            inputbytes = _cinputsize!(c.allocations, limits, inputbytes, b)
         end
-        return _ctable(s.schema, batches, stringtype, ntasks, limits)
+        return _ctable(s.schema, batches, stringtype, ntasks, limits, c.allocations)
     catch
         _releasebatches!(batches)
         rethrow()
