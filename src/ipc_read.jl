@@ -2123,7 +2123,7 @@ mutable struct _IOMessages{I<:IO}
 end
 
 # Read `n` bytes into `out` from index `at` on; false when the stream ends first.
-function _readinto!(m::_IOMessages, out::Vector{UInt8}, at::Int, n::Int)
+function _readinto!(m::_IOMessages, out::Vector{UInt8}, at::Int, n::Int, budget)
     k = min(length(m.head), n)
     copyto!(out, at, m.head, 1, k)
     deleteat!(m.head, 1:k)
@@ -2139,9 +2139,9 @@ function _readinto!(m::_IOMessages, out::Vector{UInt8}, at::Int, n::Int)
     return true
 end
 
-function _readbytes!(m::_IOMessages, n::Int64)
+function _readbytes!(m::_IOMessages, n::Int64, budget)
     out = Vector{UInt8}(undef, Int(n))
-    return _readinto!(m, out, 1, Int(n)) ? out : nothing
+    return _readinto!(m, out, 1, Int(n), budget) ? out : nothing
 end
 
 # A body is read in pieces of growing size, so a declared length the stream
@@ -2149,13 +2149,13 @@ end
 # itself, so they are not charged to the reader's allowance.
 const _IO_BODY_PIECE = 64 * 1024 * 1024
 
-function _readbody!(m::_IOMessages, bodylen::Int64)
+function _readbody!(m::_IOMessages, bodylen::Int64, budget)
     body = UInt8[]
     while length(body) < bodylen
         have = length(body)
         n = Int(min(bodylen - have, max(_IO_BODY_PIECE, have)))
         resize!(body, have + n)
-        _readinto!(m, body, have + 1, n) ||
+        _readinto!(m, body, have + 1, n, budget) ||
             throw(ValidationError("truncated body: need $bodylen bytes at byte $(m.pos)"))
     end
     return body
@@ -2164,7 +2164,7 @@ end
 function _nextmessage!(m::_IOMessages, limits::Limits, budget::AllocationBudget)
     at = m.pos
     isempty(m.head) && eof(m.io) && return nothing   # the stream ended between messages
-    prefix = _readbytes!(m, Int64(8))
+    prefix = _readbytes!(m, Int64(8), budget)
     prefix === nothing && throw(ValidationError("truncated IPC prefix at byte $at"))
     word = reinterpret(UInt32, prefix)[1]
     word == CONTINUATION || throw(ValidationError(_nomarker(at, word)))
@@ -2172,12 +2172,12 @@ function _nextmessage!(m::_IOMessages, limits::Limits, budget::AllocationBudget)
     metalen == 0 && return nothing   # end-of-stream marker
     _checkmetalen(metalen, limits)
     _chargevector!(budget, UInt8, metalen, "metadata allocation")
-    metabytes = _readbytes!(m, metalen)
+    metabytes = _readbytes!(m, metalen, budget)
     metabytes === nothing &&
         throw(ValidationError("truncated metadata: need $metalen bytes at $at"))
     msg, version, header_type, features, bodylen =
         _verifiedmessage(metabytes, limits, budget)
-    body = _readbody!(m, bodylen)
+    body = _readbody!(m, bodylen, budget)
     return FramedMessage(
         msg,
         BufferSlice(heapregion(body), 0, length(body)),
@@ -2187,9 +2187,9 @@ function _nextmessage!(m::_IOMessages, limits::Limits, budget::AllocationBudget)
     )
 end
 
-# The budget a stream message frames under; its batch then decodes under one
-# sized from the message's own bytes.
-_framebudget(limits::Limits) = _readbudget(limits, 0)
+# A message initially frames under the minimum input allowance. A ranged
+# stream also charges its retained and fetched bytes to its batch allowance.
+_framebudget(messages, limits::Limits) = _readbudget(limits, 0)
 
 """
 An IPC stream read incrementally: messages are read and decoded as record
@@ -2213,7 +2213,7 @@ end
 
 function _StreamReader(messages, limits::Limits)
     _validatelimits(limits)
-    fm = _nextmessage!(messages, limits, _framebudget(limits))
+    fm = _nextmessage!(messages, limits, _framebudget(messages, limits))
     fm === nothing && throw(ValidationError(_emptystream(messages.pos)))
     st = _StreamState(fm, limits)
     region = messages isa _RegionMessages ? messages.blob.region : heapregion(UInt8[])
@@ -2292,13 +2292,16 @@ function _readrecord!(r::_StreamReader)
                 ValidationError("stream ended before required dictionary batches arrived"),
             )
         end
-        fm = _nextmessage!(r.messages, r.limits, _framebudget(r.limits))
+        framebudget = _framebudget(r.messages, r.limits)
+        fm = _nextmessage!(r.messages, r.limits, framebudget)
         if fm === nothing
             r.done = true
             continue
         end
         _checkstreammessage(r.st, fm)
-        budget = _readbudget(r.limits, fm.body.len)
+        budget =
+            r.messages isa _IOMessages{_SourceIO} ? framebudget :
+            _readbudget(r.limits, fm.body.len)
         header = fm.msg.header
         if header isa Meta.DictionaryBatch
             state = DecodeState(budget)
@@ -2333,7 +2336,7 @@ function _countrecords(r::_StreamReader{_RegionMessages})
     m = _RegionMessages(r.messages.blob, r.start)
     n = 0
     while true
-        fm = _nextmessage!(m, r.limits, _framebudget(r.limits))
+        fm = _nextmessage!(m, r.limits, _framebudget(m, r.limits))
         fm === nothing && return n
         fm.msg.header isa Meta.RecordBatch && (n += 1)
     end

@@ -1216,33 +1216,51 @@ _SourceIO(sf::SourceFile) = _SourceIO(sf, Int64(0), UInt8[], Int64(0), _SOURCE_R
 const _SOURCE_READAHEAD = Int64(64 * 1024)
 
 Base.eof(io::_SourceIO) = io.pos >= io.sf.len
-function Base.unsafe_read(io::_SourceIO, p::Ptr{UInt8}, n::UInt)
-    want = Int64(n)
-    want <= io.sf.len - io.pos || throw(EOFError())
+function _framebudget(m::_IOMessages{_SourceIO}, limits::Limits)
+    budget = _readbudget(limits, 0)
+    _chargevector!(budget, UInt8, length(m.io.window), "retained stream readahead")
+    return budget
+end
+
+function _readbody!(m::_IOMessages{_SourceIO}, bodylen::Int64, budget)
+    io = m.io
+    bodylen <= io.sf.len - io.pos ||
+        throw(ValidationError("truncated body: need $bodylen bytes at byte $(m.pos)"))
+    # The source length backs this frame. Size its allowance before reserving the body.
+    old = @atomic budget.limit
+    new = _readlimit(io.sf.limits, bodylen)
+    new > old && _setlimit!(budget, old, new)
+    _chargevector!(budget, UInt8, bodylen, "ranged stream body")
+    return _readbytes!(m, bodylen, budget)::Vector{UInt8}
+end
+
+function _readinto!(m::_IOMessages{_SourceIO}, out::Vector{UInt8}, at::Int, n::Int, budget)
+    io = m.io
+    n <= io.sf.len - io.pos || return false
     windowend = io.windowstart + length(io.window)
-    buffered =
-        io.windowstart <= io.pos < windowend ? min(windowend - io.pos, want) : Int64(0)
+    buffered = io.windowstart <= io.pos < windowend ? min(windowend - io.pos, n) : 0
     if buffered > 0
         from = Int(io.pos - io.windowstart) + 1
-        GC.@preserve io unsafe_copyto!(p, pointer(io.window, from), buffered)
+        copyto!(out, at, io.window, from, buffered)
         io.pos += buffered
     end
-    rest = want - buffered
-    rest == 0 && return nothing
-    # One fetch covers the rest and the next window (a body and the next
-    # message's prefix and metadata, for a stream).
-    # A read shorter than one `_READ_RANGE` brings the readahead and doubles
-    # it; a longer one (a large message) brings only the base readahead.
-    short = rest < _READ_RANGE
-    len = min(rest + (short ? io.ahead : _SOURCE_READAHEAD), io.sf.len - io.pos)
-    short && (io.ahead = min(2 * io.ahead, _READ_RANGE))
-    fetched = _fetchinto!(Vector{UInt8}(undef, len), 1, io.sf, io.pos, len)
-    GC.@preserve fetched unsafe_copyto!(p + buffered, pointer(fetched), rest)
-    io.pos += rest
-    # Keep only the readahead, not a copy of the bytes just delivered.
-    io.window = fetched[(rest + 1):end]
-    io.windowstart = io.pos
-    return nothing
+    rest = n - buffered
+    if rest > 0
+        short = rest < _READ_RANGE
+        # Both the fetch and its retained suffix are charged before reading.
+        ahead = min(short ? io.ahead : _SOURCE_READAHEAD, _remaining(budget) ÷ 8)
+        len = min(rest + ahead, io.sf.len - io.pos)
+        short && (io.ahead = min(2 * io.ahead, _READ_RANGE))
+        _chargeblockfetch!(budget, io.sf, len)
+        _chargevector!(budget, UInt8, len - rest, "stream readahead")
+        fetched = _fetchblockbytes(io.sf, io.pos, len)
+        copyto!(out, at + buffered, fetched, 1, rest)
+        io.pos += rest
+        io.window = fetched[(rest + 1):end]
+        io.windowstart = io.pos
+    end
+    m.pos += n
+    return true
 end
 
 # One exact range through the source, bounds-checked against the length

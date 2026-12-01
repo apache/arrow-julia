@@ -140,23 +140,25 @@ end
 end
 
 @testset "Range limits, ownership, and empty dictionary scans" begin
-    large = bytes((x=collect(Int64, 1:1_000_000),); file=true)
-    for (limits, error) in (
-        (Arrow.Limits(max_total_allocated_bytes=200_000), Arrow.AllocationLimitError),
-        (Arrow.Limits(max_body_bytes=200_000), Arrow.ValidationError),
-    )
-        counter = CountingSource(large)
-        @test_throws error first(Arrow.Stream(counter; limits))
+    for file in (false, true)
+        large = bytes((x=collect(Int64, 1:1_000_000),); file)
+        for (limits, error) in (
+            (Arrow.Limits(max_total_allocated_bytes=200_000), Arrow.AllocationLimitError),
+            (Arrow.Limits(max_body_bytes=200_000), Arrow.ValidationError),
+        )
+            counter = CountingSource(large)
+            @test_throws error first(Arrow.Stream(counter; limits))
+            @test counter.largest[] <= 200_000
+        end
+        # A small first batch cannot trigger a prefetch of an oversized successor.
+        parts = Tables.partitioner([(x=[1],), (x=collect(Int64, 1:1_000_000),)])
+        counter = CountingSource(bytes(parts; file))
+        s = Arrow.Stream(counter; limits=Arrow.Limits(max_total_allocated_bytes=200_000))
+        firstbatch, state = iterate(s)
+        @test firstbatch.x == [1]
+        @test_throws Arrow.AllocationLimitError iterate(s, state)
         @test counter.largest[] <= 200_000
     end
-    # A small first batch cannot trigger a prefetch of an oversized successor.
-    parts = Tables.partitioner([(x=[1],), (x=collect(Int64, 1:1_000_000),)])
-    counter = CountingSource(bytes(parts; file=true))
-    s = Arrow.Stream(counter; limits=Arrow.Limits(max_total_allocated_bytes=200_000))
-    firstbatch, state = iterate(s)
-    @test firstbatch.x == [1]
-    @test_throws Arrow.AllocationLimitError iterate(s, state)
-    @test counter.largest[] <= 200_000
 
     data = bytes((x=[1, 2], y=["one", "two"]); file=true)
     remote = CountingSource(data)
