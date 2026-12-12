@@ -104,9 +104,9 @@ the rename, `write` throws a `Base.IOError` and the old file is kept.
 
 Partitions are read, encoded, and published one at a time, so a partitioned
 source such as `CSV.Chunks` writes in about one partition's memory. A
-partition with no rows adds no record batch, so a table with no rows writes
-its schema alone, as pyarrow writes one. One
-partition declares each field's nullability from its element type; several
+partition with no rows adds a record batch only when it carries dictionary
+categories that would otherwise be lost. A single partition declares each
+field's nullability from its element type; several
 partitions, or an iterator whose length is unknown, take their schema from the first,
 with every field nullable, and
 later partitions conform to it as later tables of an [`Arrow.Writer`](@ref)
@@ -330,9 +330,9 @@ DictionaryReplacement feature, which strict readers such as nanoarrow refuse.
 `close` finishes the output, which then holds every batch written so far;
 closing again does nothing. A writer closed before it receives a table writes
 an output with no columns; one abandoned without `close` leaves a stream
-without its end marker or a file without its footer. A table, or partition,
-with no rows adds no record batch. One task owns a writer: overlapping calls
-are not synchronized.
+without its end marker or a file without its footer. A partition with no
+rows adds a record batch only when it supplies new dictionary categories.
+One task owns a writer: overlapping calls are not synchronized.
 """
 mutable struct Writer
     const io::IO
@@ -611,9 +611,18 @@ Base.@nospecializeinfer function _writepartition!(
             ),
         )
     end
-    # A partition with no rows writes no record batch, as pyarrow writes an
-    # empty table; the first one still fixes the schema (`_writebatch!`).
-    n == 0 && w.st !== nothing && return nothing
+    # The first partition fixes the schema. Later empty partitions can
+    # still contribute unused categories to an IPC dictionary.
+    if n == 0 && w.st !== nothing
+        w.exported === nothing || return nothing
+        fields = (w.schema::AC.Schema).fields
+        any(eachindex(columns)) do j
+            fields[j].type isa AC.DictionaryType && (
+                (own !== nothing && own[j] !== nothing && !isempty(own[j])) ||
+                _hasrefpool(columns[j])
+            )
+        end || return nothing
+    end
     encoded = _dictencodeflags(names, w.dictencode)
     for j in eachindex(columns)
         col = columns[j]
@@ -650,6 +659,20 @@ Base.@nospecializeinfer function _writepartition!(
         )
     end
     return nothing
+end
+
+# The schema names a dictionary but does not store its categories. A
+# zero-row batch makes a new pool visible to readers that obtain their
+# dictionaries from record batches, including for a completely empty table.
+function _hasnewcategories(st::IPCWriteState, columns)
+    for (field, pool) in dictionarypools(st.schema.fields, columns)
+        pool.len == 0 && continue
+        old = get(st.current, st.ids[field], nothing)
+        old === nothing && return true
+        vf = AC.dictvaluefield(field, field.type::AC.DictionaryType)
+        _poolsequal(vf, old, pool) || return true
+    end
+    return false
 end
 
 "One record batch: the first fixes the schema; later ones must conform to it."
@@ -692,8 +715,9 @@ Base.@nospecializeinfer function _writebatch!(
         _beginwrite!(w, fields, retained, names; several, input=part)
         batch = AC.RecordBatch(w.schema, coldata, nrows)
         w.exported === nothing || push!(w.exported, several ? copy(batch) : batch)
-        nrows == 0 && return nothing
-        writebatch!(w.st::IPCWriteState, batch; recycle=_handoff!(w.pool))
+        st = w.st::IPCWriteState
+        nrows == 0 && !_hasnewcategories(st, coldata) && return nothing
+        writebatch!(st, batch; recycle=_handoff!(w.pool))
         return nothing
     end
     sch = w.schema::AC.Schema
@@ -725,6 +749,7 @@ Base.@nospecializeinfer function _writebatch!(
     for (id, js) in shared
         _mergesharedpool!(coldata, sch.fields, js, get(st.current, id, nothing))
     end
+    nrows == 0 && !_hasnewcategories(st, coldata) && return nothing
     # A fresh Schema over the BUILT fields, so `writebatch!` re-checks them
     # against the writer's schema instead of trusting construction.
     batch = AC.RecordBatch(AC.Schema(fields; metadata=sch.metadata), coldata, nrows)
@@ -1012,7 +1037,9 @@ end
     Arrow.append(sink; kwargs...)
 
 Add `table`'s record batches to an existing IPC STREAM (`sink` is a file
-path or a seekable read/write `IO`). The existing stream's message metadata
+path or a seekable read/write `IO`). Writes must honor the seek position to
+replace the end marker. An `IOBuffer` with `append=true` is refused before
+its contents or position change. The existing stream's message metadata
 is checked and its dictionaries are decoded first; its record batch bodies
 are not read, so a corrupt batch already in the stream is not detected. The
 new columns are constructed against the stream's schema (same
@@ -1054,6 +1081,16 @@ function append(path::AbstractString, tbl; kwargs...)
 end
 
 function append(io::IO, tbl; kwargs...)
+    # An append-mode buffer seeks for reads but always writes after the
+    # end marker, so readers would never reach the new batches.
+    io isa Base.GenericIOBuffer &&
+        io.append &&
+        throw(
+            ArgumentError(
+                "Arrow.append must overwrite the stream end marker; use a read/write " *
+                "IOBuffer with append=false",
+            ),
+        )
     seekstart(io)
     bytes = Base.read(io)
     isempty(bytes) && return write(io, tbl; file=false, kwargs...)

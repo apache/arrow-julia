@@ -97,8 +97,10 @@ instead; a single value larger than 2 GiB needs it.
 ## Batches and partitions
 
 Each `Tables.partitions` partition of the source becomes one or more record batches of at
-most `batchsize` rows; a partition with no rows adds none, so a table with no rows writes
-its schema alone. `Arrow.write(path, Arrow.Stream(src))` keeps the source's record
+most `batchsize` rows. An empty table usually writes its schema alone. A partition
+with no rows writes a zero-row batch if it supplies new dictionary categories, so an
+empty result can keep its levels and their order.
+`Arrow.write(path, Arrow.Stream(src))` keeps the source's record
 batches. Partitions are read, encoded, and written one at a time, so
 `Arrow.write("big.arrow", CSV.Chunks("big.csv"))` holds about one chunk in memory.
 
@@ -206,8 +208,10 @@ are staged in a private sibling directory. Replacement keeps the file's mode bit
 macOS it also copies extended attributes and ACLs to the replacement file.
 
 [`Arrow.append(path, table)`](@ref Arrow.append) adds a table's record batches to an
-existing stream-format file (or a seekable `IO`), under the same rules; a missing or empty
-file starts a new stream. Use one writer per destination. Append requires V5 stream
+existing stream-format file or a seekable read/write `IO`. A missing or empty file
+starts a new stream. Writes must honor the seek position so the new batches can
+replace the end marker. For an `IOBuffer`, use `append=false` (the default).
+Use one writer per destination. Append requires V5 stream
 metadata. To append compressed batches, start the stream with compression enabled.
 Use `Arrow.Writer` to produce a file incrementally, or use `Arrow.write` to rewrite it.
 

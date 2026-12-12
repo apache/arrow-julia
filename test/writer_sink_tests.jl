@@ -78,6 +78,16 @@ end
         @test take!(io) == original
     end
 
+    @testset "append-mode buffers cannot overwrite the end marker" begin
+        original = Arrow._writebytes((a=[1, 2],); file=false)
+        io = IOBuffer(copy(original); read=true, write=true, append=true)
+        seek(io, 3)
+        err = @test_throws ArgumentError Arrow.append(io, (a=[3, 4],))
+        @test occursin("append=false", err.value.msg)
+        @test position(io) == 3
+        @test take!(io) == original
+    end
+
     @testset "invalid constructor options preserve the sink" begin
         original = UInt8[0x00, 0xff, 0x41, 0x52, 0x52, 0x4f, 0x57]
         constructors = (

@@ -1823,7 +1823,23 @@ function _chainviews(first::V, f::AC.Field, datas, ctx::_ViewContext, T::Type) w
         col isa V || return _uninferred(_mixedchainviews, first, f, datas, ctx, T)
         cols[k] = col
     end
+    V <: DictEncoded && isempty(cols[end]) && _keeptrailinglevels!(cols, f, datas)
     return ChainedVector(cols)
+end
+
+# ChainedVector drops empty chunks. A trailing zero-row batch can still
+# extend the dictionary, so give its pool to the last chunk with rows only
+# if every existing index keeps its meaning. Replacements need their own pool.
+function _keeptrailinglevels!(cols::Vector{V}, f, datas) where {V<:DictEncoded}
+    i = findlast(!isempty, cols)
+    i === nothing && return
+    old = datas[i].dictionary::AC.ArrayData
+    new = datas[end].dictionary::AC.ArrayData
+    old.len < new.len || return
+    vf = AC.dictvaluefield(f, f.type::AC.DictionaryType)
+    _poolrangeequal(vf, old, Int64(0), new, Int64(0), old.len) || return
+    cols[i] = V(cols[i].indices, cols[end].pool, cols[i].ordered)
+    return nothing
 end
 
 _mixedchainviews(first, f::AC.Field, datas, ctx::_ViewContext, T::Type) = ChainedVector(

@@ -98,7 +98,8 @@ received
 
 An `IO` that buffers its writes, such as a file's `IOStream`, may hold a batch until
 `flush(io)`. [`Arrow.append`](@ref) adds batches to the end of an existing stream in a
-file or a seekable `IO`.
+file or a seekable read/write `IO` that allows overwriting the end marker.
+Use `append=false` for an `IOBuffer`.
 
 `Arrow.Table(io)` reads an `IO` to its end and refuses bytes after a stream's end marker.
 To read several streams written one after another to one `IO`, call `Arrow.Stream(io)`

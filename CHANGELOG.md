@@ -126,6 +126,10 @@ code, and what Arrow 2.x can read of files Arrow 3.0 writes.
 
 ### Fixed
 
+- Writing an empty categorical column preserves its levels and their order, including
+  when a filter removes every row.
+- `Arrow.append` rejects an `IOBuffer` opened with `append=true` before writing. Its
+  forced appends would leave new rows after the end marker, hidden from readers.
 - Polars' IPC files read; 2.x read them as an empty table.
 - Decimal32 and Decimal64 columns read their values; 2.x read them as 128-bit values.
 - Timestamps finer than a millisecond read exactly.

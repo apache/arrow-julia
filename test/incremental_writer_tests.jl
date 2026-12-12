@@ -431,6 +431,45 @@ batchkinds(bytes) = [
         @test Arrow.Table(path).dt == [DateTime(1970), DateTime(2026, 1, 2, 3)]
     end
 
+    @testset "empty partitions keep dictionary levels and order" begin
+        levels = ["c", "b", "unused"]
+        ordered(values, pool=levels) =
+            CategoricalArrays.categorical(values; levels=pool, ordered=true)
+        for file in (true, false)
+            src = (id=[1, 2], c=ordered(["b", missing]))
+            data = Arrow._writebytes(src; file)
+            filtered = Arrow.Table(data; select=:c, filter=Arrow.col(:id) > 2)
+            for empty in ((c=ordered(String[]),), filtered)
+                bytes = Arrow._writebytes(empty; file)
+                @test Tables.rowcount(only(Arrow.Stream(bytes))) == 0
+                back = Arrow.Table(bytes)
+                @test isempty(back.c)
+                @test DataAPI.levels(back.c) == levels
+                @test CategoricalArrays.isordered(back.c)
+            end
+            # Without categories there is only a schema.
+            plain = Arrow._writebytes((c=Arrow.DictEncode(String[]),); file)
+            @test isempty(collect(Arrow.Stream(plain)))
+            # New levels can arrive before or after the last row. Repeating
+            # an existing pool does not add another empty batch.
+            initial = (c=ordered(String[], ["c", "b"]),)
+            extra = (c=ordered(String[]),)
+            parts = (initial, (c=ordered(["b"], ["c", "b"]),), extra, extra)
+            bytes, errors = writetables(parts; file)
+            @test all(isnothing, errors)
+            @test [Tables.rowcount(b) for b in Arrow.Stream(bytes)] == [0, 1, 0]
+            @test Arrow.Table(bytes).c == ["b"]
+            @test DataAPI.levels(Arrow.Table(bytes).c) == levels
+        end
+
+        # An empty batch with a replacement pool must not relabel earlier rows.
+        parts = ((c=ordered(["x"], ["x"]),), (c=ordered(String[]),))
+        bytes, errors = writetables(parts; file=false, dictreplacement=true)
+        @test all(isnothing, errors)
+        @test Arrow.Table(bytes).c == ["x"]
+        @test DataAPI.levels(last(collect(Arrow.Stream(bytes))).c) == levels
+    end
+
     @testset "dictionaries grow across tables in both formats" begin
         for file in (true, false),
             dictdeltas in (false, true),
