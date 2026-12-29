@@ -33,6 +33,9 @@ import DataDecimals, Durations
 using DataStrings: StringVector, StringPayload, BytesVector, DataBytes
 include(joinpath(@__DIR__, "support", "mapped.jl"))
 
+struct _HiddenType end
+Base.show(::IO, ::Type{_HiddenType}) = error("rendered an off-screen type")
+
 struct _InterruptingPeriod <: Dates.Period end
 struct _OutOfMemoryPeriod <: Dates.Period end
 struct _InterruptingInteger <: Integer end
@@ -657,42 +660,38 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         @test first(s).b == tbl.b
     end
 
-    @testset "showing a table with deeply nested types" begin
-        plain(x; kw...) =
-            sprint(show, MIME"text/plain"(), x; context=IOContext(devnull, kw...))
+    @testset "displaying nested column types" begin
+        limited(x, width, height=24) = sprint(
+            show,
+            MIME"text/plain"(),
+            x;
+            context=(:limit => true, :displaysize => (height, width)),
+        )
         rows = [(x=1, y=[(z=1,)]), (x=2, y=[(z=2,)])]
-        bytes = take!(Arrow.tobuffer((a=[1, 2], bb=[1.5, missing], c=rows)))
-        t = Arrow.Table(bytes)
-        text = """
+        bytes = take!(Arrow.tobuffer((a=[1, 2], bb=[1.5, missing], größe=rows)))
+        schema = """
         schema:
-         :a   Int64
-         :bb  Union{Missing, Float64}
-         :c   @NamedTuple{x::Int64, y::Arrow.ListValue{@NamedTuple{z::Int64}}}"""
-        shown = "Arrow.Table with 2 rows, 3 columns, and " * text
-        @test plain(t) == shown
-        @test plain(t; limit=true, displaysize=(24, 80)) == shown
-        @test endswith(plain(Arrow.Stream(bytes)), text)
-
-        # Each level names the type below it twice, so the full name of the
-        # innermost column doubles in length at each level.
-        nest(k) = k == 0 ? "leaf" : (left=nest(k - 1), right=nest(k - 1))
-        bytes = take!(Arrow.tobuffer((id=[1], deep=[nest(3)], größe=[nest(2)])))
-        for t in (Arrow.Table(bytes), Arrow.Stream(bytes)), width in (60, 100)
-            lines = split(plain(t; limit=true, displaysize=(24, width)), '\n')[2:end]
-            @test length(lines) == 3
-            @test lines[1] == " :id     Int64"
-            for line in lines[2:3]
-                @test textwidth(line) == width - 3
-                @test occursin("  @NamedTuple{left::", line) && endswith(line, "…")
-            end
-            # Without `:limit` the types are whole.
-            @test occursin(string(Tables.schema(t).types[2]), plain(t))
+         :a      Int64
+         :bb     Union{Missing, Float64}
+         :größe  @NamedTuple{x::Int64, y::Arrow.ListValue{@NamedTuple{z::Int64}}}"""
+        t = Arrow.Table(bytes)
+        @test repr(t) == "Arrow.Table with 2 rows, 3 columns, and " * schema
+        for x in (t, Arrow.Stream(bytes))
+            @test endswith(repr("text/plain", x), schema)
+            @test limited(x, 80) == repr(x)
+            @test endswith(limited(x, 40), " :größe  @NamedTuple{x::Int64, y::Arrow…")
         end
-        # A narrow screen still shows the start of each type, in whole characters.
-        T = NamedTuple{(Symbol("é"^100),),Tuple{Int}}
-        for width = 32:36
-            text = Arrow._typetext(IOBuffer(), T, width)
-            @test isvalid(text) && textwidth(text) == width && endswith(text, "é…")
+
+        # Neither a hidden column nor a field beyond the right edge is rendered.
+        T = NamedTuple{(Symbol("界"^20),),Tuple{_HiddenType}}
+        cols = AbstractVector[NTuple{40,Int64}[], _HiddenType[], _HiddenType[], T[]]
+        names = [:a, :hidden, :other, :b]
+        t = Arrow.Table(names, cols, nothing, nothing, Arrow.AC.ReleaseCell(), 0)
+        for width in (30, 31)
+            @test endswith(
+                limited(t, width, 7),
+                " :a  NTuple{40, Int64}\n ⋮\n :b  @NamedTuple{" * "界"^6 * "…",
+            )
         end
     end
 
@@ -706,7 +705,7 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
             (getindex, Int),
             (getindex, String),
         )
-            @test only(Base.return_types(f, (Arrow.Table, K))) <: AbstractVector
+            @test only(Base.return_types(f, (Arrow.Table, K))) === AbstractVector
         end
         @test t.b == t["b"] == t[2] == ["x", "y"]
     end

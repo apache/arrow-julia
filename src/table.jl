@@ -2371,78 +2371,67 @@ function Base.show(io::IO, t::Table)
     _showschema(io, t)
 end
 
-# Print the column names and types of `t`, one column to a line. The type of a
-# nested column names every type inside it, so its text can run to thousands of
-# characters, which take Julia a second to make. Under `:limit`, as at the REPL,
-# a type is shown only as far as it fits its line. The text goes through a string,
-# whose methods the package precompiles.
-_showschema(io::IO, t::Table) = print(io, sprint(_printschema, t; context=io))
-function _printschema(io::IO, t::Table)
+# Show only the visible rows, with one rendering of each column type.
+function _showschema(io::IO, t::Table)
     names = getfield(t, :names)
-    width = typemax(Int)
-    if get(io, :limit, false) === true
-        namewidth = maximum(nm -> textwidth(repr(nm)), names; init=0)
-        # `print_matrix` puts one space before a row and two after each column, and
-        # leaves out columns unless that is narrower than the screen.
-        width = max(displaysize(io)[2] - namewidth - 6, _MIN_SHOWN_TYPE_WIDTH)
+    columns = getfield(t, :columns)
+    n = length(names)
+    n == 0 && return
+    rows, width = get(io, :limit, false) ? displaysize(io) : (typemax(Int), typemax(Int))
+    width < 5 && return print(io, '…')
+    # Leave room for the header and prompt, as in Base.print_matrix.
+    height = max(1, rows - 4)
+    indices = if n <= height
+        1:n
+    else
+        top = height ÷ 2
+        bottom = height - top - 1
+        [1:top; 0; (n - bottom + 1):n]
     end
-    types = Any[_ShownType(_eltypeof(c), width) for c in getfield(t, :columns)]
-    Base.print_matrix(io, hcat(names, types))
+    labels = [i == 0 ? "⋮" : _schematext(io, names[i], width - 4) for i in indices]
+    # Cap the padding so one long name doesn't crowd out the other types.
+    namewidth = min(maximum(textwidth, labels), width ÷ 2)
+    for (i, label) in zip(indices, labels)
+        i == first(indices) || println(io)
+        print(io, ' ', label)
+        i == 0 && continue
+        used = textwidth(label)
+        padding = max(0, namewidth - used) + 2
+        room = width - 1 - used - padding
+        print(io, ' '^padding, _schematext(io, _eltypeof(columns[i]), room))
+    end
 end
 
-const _MIN_SHOWN_TYPE_WIDTH = 32
-
-# A type shown in at most `width` columns. `print_matrix` shows a cell several
-# times, and only the cells that fit the screen, so the text is made on first use.
-mutable struct _ShownType
-    const type::Type
-    const width::Int
-    text::String
-    _ShownType(T::Type, width::Int) = new(T, width)
+# An `IO` that stops Julia's printer, by throwing `_SchemaFull`, as soon as the next
+# character would wrap: the full name of a nested type can run to thousands of
+# characters, which take a second to make.
+struct _SchemaFull <: Exception end
+mutable struct _SchemaIO <: IO
+    const buf::IOBuffer
+    left::Int
+    cut::Int
 end
-function Base.show(io::IO, t::_ShownType)
-    isdefined(t, :text) || (t.text = _typetext(io, t.type, t.width))
-    print(io, t.text)
-end
-
-function _typetext(io::IO, @nospecialize(T::Type), width::Int)
-    width == typemax(Int) && return sprint(show, T; context=io)
-    text = sprint(
-        show,
-        _typehead(T, Ref(width ÷ 2 + 1));
-        context=IOContext(io, :color => false),
-    )
-    textwidth(text) <= width && return text
-    out = IOBuffer()
-    left = width - 1
-    for c in text
-        left -= textwidth(c)
-        left < 0 && break
-        print(out, c)
+function Base.write(io::_SchemaIO, byte::UInt8)
+    buf = io.buf
+    Base.write(buf, byte)
+    # Writes append while the read position tracks complete UTF-8 characters.
+    if bytesavailable(buf) >= leading_ones(peek(buf, UInt8))
+        io.left -= textwidth(Base.read(buf, Char))
+        io.left < 0 && throw(_SchemaFull())
+        io.left > 0 && (io.cut = position(buf)) # leave room for the ellipsis
     end
-    print(out, '…')
-    return String(take!(out))
+    return 1
 end
 
-# `T` with only its first `left[]` nested types, in the order they print; `Any`
-# replaces the others. Each type prints a name and a separator, so the text starts
-# with at least `2left[] - 1` characters of the text of `T`.
-function _typehead(@nospecialize(T), left::Base.RefValue{Int})
-    left[] > 0 || return Any
-    left[] -= 1
-    T isa Union && return Union{(_typehead(S, left) for S in Base.uniontypes(T))...}
-    isconcretetype(T) || return T
-    if T <: NamedTuple
-        n = min(fieldcount(T), left[] + 1)
-        types = Any[_typehead(fieldtype(T, i), left) for i = 1:n]
-        return NamedTuple{fieldnames(T)[1:n],Tuple{types...}}
+function _schematext(io::IO, @nospecialize(x), width::Int)
+    get(io, :limit, false) || return sprint(show, MIME"text/plain"(), x; context=io)
+    out = _SchemaIO(IOBuffer(append=true), width, 0)
+    try
+        show(IOContext(IOContext(out, io), :color => false), MIME"text/plain"(), x)
+    catch e
+        e isa _SchemaFull || rethrow()
+        truncate(out.buf, out.cut)
+        print(out.buf, '…')
     end
-    T <: Tuple && return Tuple{(_typehead(S, left) for S in fieldtypes(T))...}
-    T <: ListValue && return ListValue{_typehead(eltype(T), left)}
-    T <: Vector && return Vector{_typehead(eltype(T), left)}
-    if T <: MapValue
-        K = _typehead(keytype(T), left)
-        return MapValue{K,_typehead(valtype(T), left)}
-    end
-    return T
+    return String(take!(out.buf))
 end
