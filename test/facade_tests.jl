@@ -314,6 +314,91 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         @test_throws ArgumentError Tables.rowtable(Arrow.Stream(bytes))
     end
 
+    # A named pipe has no size to map: it reports 0, or the bytes waiting in it.
+    Sys.iswindows() || @testset "a path that names a pipe" begin
+        tables = [(x=Int64[i, i + 1], s=["a$i", "a much longer value $i"]) for i = 1:3]
+        withfifo(f, write) = mktempdir() do dir
+            path = joinpath(dir, "pipe")
+            run(`mkfifo $path`)
+            # Opening a pipe blocks until its other end opens, and Julia reads one
+            # with blocking calls, so the writer is another process.
+            writer = run(pipeline(`sh -c $write sh $path`; stderr=devnull); wait=false)
+            try
+                return f(path)
+            finally
+                kill(writer)
+                wait(writer)
+            end
+        end
+        mktempdir() do dir
+            for file in (false, true)
+                data = joinpath(dir, "data$file")
+                Arrow.write(data, Tables.partitioner(tables); file=file)
+                write = "cat '$data' > \"\$1\""
+                for mmap in (false, true)
+                    @test withfifo(p -> copy(Arrow.Table(p; mmap=mmap)), write).x ==
+                          [1, 2, 2, 3, 3, 4]
+                    @test withfifo(write) do p
+                        [copy(b.s) for b in Arrow.Stream(p; mmap=mmap)]
+                    end == [t.s for t in tables]
+                end
+                # Bytes are already waiting when the pipe is opened, so it reports a
+                # size: `cat` of the open descriptor names it as /dev/fd does.
+                if isdir("/dev/fd")
+                    child = "using Arrow; print(sum(sum(b.x) for b in Arrow.Stream(ARGS[1])))"
+                    julia = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) -e $child /dev/stdin`
+                    @test read(pipeline(`cat $data`, julia), String) == "15"
+                end
+            end
+
+            # Each batch is yielded before the writer sends the next one: the writer
+            # waits for a file the reader makes once it has a batch.
+            data = joinpath(dir, "datafalse")
+            bytes = read(data)
+            ends = Int[]
+            s = Arrow.Stream(IOBuffer(bytes))
+            for _ in s
+                push!(ends, getfield(s, :src).messages.pos)
+            end
+            head, rest = joinpath(dir, "first"), joinpath(dir, "rest")
+            Base.write(head, bytes[1:ends[1]])
+            Base.write(rest, bytes[(ends[1] + 1):end])
+            go = joinpath(dir, "go")
+            write =
+                "exec 3> \"\$1\"; cat '$head' >&3; " *
+                "while [ ! -e '$go' ]; do sleep 0.05; done; cat '$rest' >&3"
+            withfifo(write) do p
+                stream = Arrow.Stream(p)
+                got, state = iterate(stream)
+                @test got.x == [1, 2]
+                touch(go)
+                io = getfield(stream, :src).messages.io
+                @test isopen(io)
+                @test [b.x for b in Iterators.rest(stream, state)] == [[2, 3], [3, 4]]
+                # The reader opened the pipe, so it closes it at the end.
+                @test !isopen(io)
+                @test_throws ArgumentError iterate(stream)
+            end
+            rm(go)
+            withfifo(write) do p
+                stream = Arrow.Stream(p)
+                Arrow.release!(stream)
+                @test !isopen(getfield(stream, :src).messages.io)
+                @test_throws InvalidStateException iterate(stream)
+            end
+            # A caller's IO stays open.
+            open(data) do io
+                s = Arrow.Stream(io)
+                @test sum(b -> sum(b.x), s) == 15
+                Arrow.release!(s)
+                @test isopen(io)
+            end
+            for read in (Arrow.Table, Arrow.Stream), mmap in (false, true)
+                @test_throws ArgumentError read(dir; mmap=mmap)
+            end
+        end
+    end
+
     @testset "a stream-format Stream reads one batch at a time" begin
         tables = [(x=Int64[i, i + 1], s=["a$i", "a much longer value $i"]) for i = 1:3]
         # Over a pipe, each batch is yielded while the writer still holds

@@ -31,7 +31,7 @@
                 ntasks=Threads.nthreads(), limits=Arrow.Limits()) -> Arrow.Table
 
 Read Arrow IPC data, in the file or the stream format, as Tables.jl columns. `source` is
-a path, an `IO` (read to its end), a byte vector (read in place: do not modify it while
+a path, an `IO` (read to its end, as is a path that names a pipe), a byte vector (read in place: do not modify it while
 the columns are in use), or an [`Arrow.AbstractArrowSource`](@ref). Any other `source`
 that `open(source, "r")` accepts, such as a FilePathsBase.jl path, reads as the file or
 `IO` it opens.
@@ -1666,8 +1666,8 @@ _isfileregion(r::OwnerRegion) =
     AC.slicebytes(AC.subslice(AC.BufferSlice(r, 0, r.len), 0, 6)) == FILE_MAGIC
 
 # The bytes of `source` as one region, and whether it is a file mapping: a
-# path mapped (or read, with `mmap=false`), an `IO` read to its end, a byte
-# vector in place, or an opened reader's bytes.
+# path mapped (or read, with `mmap=false` or from a pipe), an `IO` read to its end,
+# a byte vector in place, or an opened reader's bytes.
 _openregion(path::AbstractString; kwargs...) =
     open(io -> _fileregion(io, path; kwargs...), path, "r")
 function _openregion(io::IO; budget, kwargs...)
@@ -1690,15 +1690,26 @@ function _openregion(source; kwargs...)
     end
 end
 
+# Whether open file `io` holds a known number of bytes, which can be mapped. A
+# pipe or a device does not, and neither does a file generated as it is read, such
+# as those in `/proc`, which report a size of 0. (A pipe can report the bytes
+# waiting in it.)
+function _hasknownsize(io::IOStream, label)
+    st = stat(io)
+    isdir(st) && throw(ArgumentError("$label is a directory, not an Arrow file"))
+    return isfile(st) && st.size > 0
+end
+
 # An open file, from its start (`label` names it in errors). Columns read a
 # mapping in place, so `release!` does not unmap it: the mapping lives until
 # nothing reaches it.
 function _fileregion(io::IOStream, label; mmap::Bool, budget)
+    _hasknownsize(io, label) || return heapregion(_readio(io, budget)), false
     reported = stat(io).size
     (reported isa Integer && 0 <= reported <= typemax(Int)) ||
         throw(AC.ValidationError("source file length is not addressable"))
     size = Int(reported)
-    mmap && size > 0 && return AC._mmapregion(io, label; eager=false), true
+    mmap && return AC._mmapregion(io, label; eager=false), true
     _chargevector!(budget, UInt8, size, "source file read")
     bytes = Base.read(io, size)
     length(bytes) == size || throw(
@@ -1993,7 +2004,7 @@ stream is its own `Tables.partitions`, so `Arrow.write(sink, stream)` writes a r
 batch for each batch read.
 
 Batches are read as the iteration reaches them: from a stream-format `IO`, such as a
-pipe or a socket, as they arrive; from a mapped path, in place; and from an
+pipe or a socket, or a path that names a pipe, as they arrive; from a mapped path, in place; and from an
 [`Arrow.AbstractArrowSource`](@ref), by range: a batch of at most 1 MiB whole, several to
 a request, and a larger one only its selected and filter columns. A file-format `IO` is
 read to its end first. A loop that drops each batch holds one batch at a time, plus the
@@ -2003,8 +2014,8 @@ dictionaries, and each batch is read under its own allocation allowance
 `Tables.schema(stream)`, `Tables.columnnames(stream)`, `DataAPI.metadata(stream)`, and
 `DataAPI.colmetadata(stream, col)` read no data. A file-format source also has
 `length(stream)`, `stream[i]`, and `DataAPI.nrow(stream)`, counted from the batches'
-metadata. A stream-format source is read in order, and one over an `IO` can be iterated
-once.
+metadata. A stream-format source is read in order, and one over an `IO` or a pipe can be
+iterated once.
 
 The tables a stream yields share its source: [`Arrow.release!`](@ref) of the stream or
 of any of them releases all of them.
@@ -2066,9 +2077,14 @@ end
 Stream(::AbstractVector{UInt8}, ::Integer, ::Any=nothing; kwargs...) =
     _bytewindowerror(:Stream)
 
-AC.release!(s::Stream) = AC.release!(getfield(s, :closed))
+function AC.release!(s::Stream)
+    AC.release!(getfield(s, :closed))
+    src = getfield(s, :src)
+    src isa _StreamReader && _closeowned(src.messages)
+    return nothing
+end
 
-# The reader of a stream's source. A path, a byte vector, or an opened reader
+# The reader of a stream's source. A file, a byte vector, or an opened reader
 # reads in place: a stream-format region frames its messages as the iteration
 # reaches them, and a file-format region decodes its record batches on
 # demand. A stream-format `IO` is read one message at a time, and a
@@ -2077,15 +2093,33 @@ AC.release!(s::Stream) = AC.release!(getfield(s, :closed))
 # dictionaries first), a stream-format object one message at a time.
 function _openstream(source; mmap::Bool, limits::Limits, budget)
     region, mapped = _openregion(source; mmap=mmap, budget=budget)
+    return _openstream(region, mapped, limits, budget)
+end
+function _openstream(region::OwnerRegion, mapped::Bool, limits::Limits, budget)
     _boundbudget!(budget, limits, region.len)
     _isfileregion(region) || return _StreamReader(_RegionMessages(region), limits)
     return _unmaponerror(() -> _readfile(region, limits, budget), region, mapped)
 end
-function _openstream(io::IO; limits::Limits, budget, kwargs...)
+# A path can name a pipe, whose batches are read as they arrive: the reader keeps
+# it open, and closes it at the end of the stream.
+function _openstream(path::AbstractString; mmap::Bool, limits::Limits, budget)
+    io = open(path, "r")
+    src = nothing
+    try
+        if _hasknownsize(io, path)
+            region, mapped = _fileregion(io, path; mmap=mmap, budget=budget)
+            return _openstream(region, mapped, limits, budget)
+        end
+        return src = _openstream(io; limits=limits, budget=budget, owned=true)
+    finally
+        src isa _StreamReader || close(io)
+    end
+end
+function _openstream(io::IO; limits::Limits, budget, owned::Bool=false, kwargs...)
     eof(io) && _atend(io)
     head = Base.read(io, 8)
     (length(head) >= 6 && view(head, 1:6) == FILE_MAGIC) ||
-        return _StreamReader(_IOMessages(io, head, Int64(0)), limits)
+        return _StreamReader(_IOMessages(io, head, Int64(0), owned), limits)
     # The file format needs its footer: read the rest.
     bytes = vcat(head, _readio(io, budget))
     _boundbudget!(budget, limits, length(bytes))

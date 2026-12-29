@@ -2122,13 +2122,19 @@ end
 The messages of an IPC stream read from an `IO` one at a time: each message's
 metadata and body are read when the reader reaches them, so a pipe or socket
 streams with one message in memory. `head` holds bytes already read from the
-`IO` (while telling the formats apart).
+`IO` (while telling the formats apart). `owned` marks an `IO` the reader opened
+itself, and closes once it needs no more of it.
 """
 mutable struct _IOMessages{I<:IO}
     const io::I
     head::Vector{UInt8}
     pos::Int64
+    const owned::Bool
 end
+_IOMessages(io::IO, head, pos) = _IOMessages(io, head, pos, false)
+
+_closeowned(m::_IOMessages) = m.owned && close(m.io)
+_closeowned(::_RegionMessages) = nothing
 
 # Read `n` bytes into `out` from index `at` on; false when the stream ends first.
 function _readinto!(m::_IOMessages, out::Vector{UInt8}, at::Int, n::Int, budget)
@@ -2288,6 +2294,7 @@ function _nextrecord!(r::_StreamReader)
         return _readrecord!(r)
     catch
         r.failed = true
+        _closeowned(r.messages)
         rethrow()
     end
 end
@@ -2304,6 +2311,7 @@ function _readrecord!(r::_StreamReader)
         fm = _nextmessage!(r.messages, r.limits, framebudget)
         if fm === nothing
             r.done = true
+            _closeowned(r.messages)
             continue
         end
         _checkstreammessage(r.st, fm)

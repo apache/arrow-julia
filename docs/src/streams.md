@@ -65,12 +65,13 @@ When a filter determines which batch reaches the limit, count the batches during
 iteration. A limit of zero always has zero batches.
 
 A stream-format source has no index: it is read in order, its batch count is known only
-once it has been read, and an `Arrow.Stream` over an `IO` can be iterated once.
+once it has been read, and an `Arrow.Stream` over an `IO` or a pipe can be iterated once.
 
 ## Read a stream as it arrives
 
-Over a stream-format `IO`, `Arrow.Stream` reads each record batch when the iteration
-reaches it, so a consumer processes batches while the producer is still writing.
+Over a stream-format `IO`, or a path that names a pipe, such as one made by `mkfifo` or
+`/dev/stdin`, `Arrow.Stream` reads each record batch when the iteration reaches it, so a
+consumer processes batches while the producer is still writing.
 [`Arrow.Writer(io)`](@ref Arrow.Writer) is the producer's side: each
 `Arrow.write(writer, table)` writes that table's batches to the `IO` before it returns,
 and `close(writer)` writes the end marker and leaves the `IO` open. Here the two ends of
