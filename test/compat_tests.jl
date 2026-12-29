@@ -480,16 +480,29 @@ end
     t = Arrow.Table(Arrow.tobuffer((; w)))
     @test eltype(t.w) == Arrow.DataStrings.DataString
     @test t.w == ["b", "a", "b"]
+    # A view keeps the whole pool, including the unused "b".
+    @test pool(Arrow.DictEncode(view(p, 1:2))) == ["b", "a", "z"]
+    @test pool(Arrow.DictEncode(m)) == ["a"]
+    @test pool(Arrow.DictEncode(w)) == ["c", "b", "a"]
+    for x in (PooledArray(String[]), CompatWrappedVector(UInt32[], String[]))
+        t = Arrow.Table(Arrow.tobuffer((; x=Arrow.DictEncode(x))))
+        @test isempty(t.x)
+        @test eltype(t.x) == Arrow.DataStrings.DataString
+    end
     # Arrow.Writer encodes them too; later tables' new categories extend them.
     io = IOBuffer()
     Arrow.Writer(io) do writer
         Arrow.write(writer, (; p=PooledArray(["a", "b", "a"]), w))
-        return Arrow.write(writer, (; p=PooledArray(["c", "c", "d"]), w))
+        w2 = CompatWrappedVector(UInt32[1, 2, 1], ["new", "a"])
+        return Arrow.write(
+            writer,
+            (; p=PooledArray(["c", "c", "d"]), w=Arrow.DictEncode(w2)),
+        )
     end
     t = Arrow.Table(take!(io))
     @test all(f -> f.type isa AC.DictionaryType, getfield(t, :schema).fields)
     @test t.p == ["a", "b", "a", "c", "c", "d"]
-    @test t.w == ["b", "a", "b", "b", "a", "b"]
+    @test t.w == ["b", "a", "b", "new", "a", "new"]
     # A struct whose fields cannot be written names the column and type.
     err = @test_throws ArgumentError Arrow.tobuffer((; x=[CompatHasPtr(C_NULL)]))
     @test occursin("column x holds", err.value.msg)

@@ -3979,9 +3979,9 @@ function _widenedtype(T::Type, S::Type)
 end
 
 "One value pool: keep a retained prefix exactly and append new categories."
-function _dictionarypool(v::AbstractVector, retainedpool; writetype=nothing)
+function _dictionarypool(v::AbstractVector, retainedpool)
     if retainedpool === nothing
-        T = writetype === nothing ? Base.nonmissingtype(_eltypeof(v)) : writetype
+        T = Base.nonmissingtype(_eltypeof(v))
         T === Union{} && throw(
             ArgumentError(
                 "cannot infer a dictionary value type from empty or all-missing columns",
@@ -4135,6 +4135,9 @@ function _withfieldmetadata(f::AC.Field, metadata::Vector{Pair{String,String}})
     )
 end
 
+_dictsource(x::DictEncode) = x.data
+_dictsource(x) = x
+
 # A column with a DataAPI ref pool (a PooledArray or CategoricalArray, say) is
 # written dictionary-encoded, as Arrow 2.x did: its pool, in pool order and
 # with unused entries, starts the Arrow dictionary. `refpools=false` writes
@@ -4161,25 +4164,33 @@ _onlyuuids(x) =
     all(y -> y === missing || y isa UUIDs.UUID, x) && any(y -> y isa UUIDs.UUID, x)
 
 """
-The values and category pool of a ref-pool column. Pool values that are
-wrappers without an ArrowTypes.jl mapping (CategoricalArrays' values) unwrap
-through `DataAPI.unwrap`; a mapped element type keeps its values so its
-ArrowTypes.jl lowering applies.
+The non-null categories in pool order and whether to unwrap the rows too.
+An ArrowTypes.jl mapping takes precedence over `DataAPI.unwrap`.
 """
-function _refpoolvalues(x::AbstractVector)
+function _refpoolhint(x::AbstractVector)
     T = Base.nonmissingtype(_eltypeof(x))
     mapped = ArrowTypes.ArrowType(T) !== T || ArrowTypes.arrowname(T) !== Symbol()
     pool = DataAPI.refpool(x)
-    unwrap =
-        !mapped &&
-        _uninferred(any, v -> v !== missing && DataAPI.unwrap(v) !== v, pool)::Bool
-    values = unwrap ? [DataAPI.unwrap(v) for v in x] : x
-    hint = Base.nonmissingtype(_eltypeof(values))[]
-    # Iterate: CategoricalArrays' ref pool is indexed from zero.
-    for v in pool
-        v === missing || push!(hint, unwrap ? DataAPI.unwrap(v) : v)
+    if !mapped
+        if all(v -> v === missing, pool)
+            # With no level to unwrap, use only a concrete inferred type.
+            U = Base.promote_op(DataAPI.unwrap, T)
+            U !== T && isconcretetype(U) && return U[], true
+        elseif _uninferred(any, v -> v !== missing && DataAPI.unwrap(v) !== v, pool)::Bool
+            return [DataAPI.unwrap(v) for v in pool if v !== missing], true
+        end
     end
-    return values, hint
+    # Iterate: CategoricalArrays' ref pool is indexed from zero.
+    return T[v for v in pool if v !== missing], false
+end
+
+function _refpoolvalues(x::AbstractVector)
+    hint, unwrap = _refpoolhint(x)
+    unwrap || return x, hint
+    # A single batch can contain only missing values or only non-missing ones.
+    U = eltype(hint)
+    S = Missing <: _eltypeof(x) ? Union{Missing,U} : U
+    return S[DataAPI.unwrap(v) for v in x], hint
 end
 
 """
@@ -4290,7 +4301,7 @@ end
 
 "A dictionary column of `_constructcolumnparts`: its field and data."
 function _dictcolumnparts(name, fieldname, part, poolhint, retained, growable, context)
-    values = part isa DictEncode ? (part::DictEncode).data : part
+    values = _dictsource(part)
     if _hasrefpool(values)
         values, hint = _uninferred(_refpoolvalues, values)::Tuple
         poolhint === nothing && (poolhint = hint)

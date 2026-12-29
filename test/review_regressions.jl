@@ -188,6 +188,40 @@ end
     end
 end
 
+@testset "Arrow.DictEncode preserves categorical levels and nullability" begin
+    for c in (
+        categorical(["b", "a", "b"]; levels=["b", "unused", "a"], ordered=true),
+        categorical(["a", missing, "b"]),
+        categorical(Union{Missing,String}["a", "b"]),
+        categorical([3, 1, 3]),
+        view(categorical(["a", "b", "a"]; ordered=true), 2:3),
+        categorical(String[]),
+        categorical(Union{Missing,String}[missing, missing]),
+        categorical(Union{Missing,String}[missing]; levels=["unused"]),
+    )
+        values = DataAPI.unwrap.(c)
+        # A batch may see only missing, or no missing values at all.
+        data = bytes((x=Arrow.DictEncode(c),); batchsize=1, dictencode=false)
+        @test data == bytes((x=c,); batchsize=1)
+        t = Arrow.Table(data)
+        f = only(getfield(t, :schema).fields)
+        @test f.type isa AC.DictionaryType
+        @test f.type.ordered == isordered(c)
+        @test f.nullable == (Missing <: eltype(c))
+        @test isequal(t.x, values)
+        @test DataAPI.levels(t.x) == DataAPI.unwrap.(levels(c))
+        @test isequal(Arrow.Table(bytes((x=c,); batchsize=1, dictencode=false)).x, values)
+    end
+
+    # The first empty pool fixes the type. Later empty partitions can add levels.
+    initial = (x=Arrow.DictEncode(categorical(String[])),)
+    rows = (x=Arrow.DictEncode(categorical(["a"])),)
+    extra = (x=Arrow.DictEncode(categorical(String[]; levels=["b"])),)
+    t = Arrow.Table(bytes(Tables.partitioner((initial, rows, extra))))
+    @test t.x == ["a"]
+    @test DataAPI.levels(t.x) == ["a", "b"]
+end
+
 @noinline function retainedscan()
     data = bytes((x=collect(Int64, 1:100_000),); file=true)
     return Arrow.Table(data; limit=1), WeakRef(AC._storageroot(data))
