@@ -120,6 +120,7 @@ arrowname(T) = EMPTY_SYMBOL
 hasarrowname(T) = arrowname(T) !== EMPTY_SYMBOL
 arrowname(::Type{Union{T,Missing}}) where {T} = arrowname(T)
 arrowname(::Type{Union{T,Nothing}}) where {T} = arrowname(T)
+arrowname(::Type{Union{T,Missing,Nothing}}) where {T} = arrowname(T)
 arrowname(::Type{Union{Missing,Nothing}}) = arrowname(Nothing)
 arrowname(::Type{Missing}) = EMPTY_SYMBOL
 arrowname(::Type{Any}) = EMPTY_SYMBOL
@@ -138,6 +139,7 @@ const EMPTY_STRING = ""
 arrowmetadata(T) = EMPTY_STRING
 arrowmetadata(::Type{Union{T,Missing}}) where {T} = arrowmetadata(T)
 arrowmetadata(::Type{Union{T,Nothing}}) where {T} = arrowmetadata(T)
+arrowmetadata(::Type{Union{T,Missing,Nothing}}) where {T} = arrowmetadata(T)
 arrowmetadata(::Type{Union{Missing,Nothing}}) = EMPTY_STRING
 arrowmetadata(::Type{Nothing}) = EMPTY_STRING
 arrowmetadata(::Type{Missing}) = EMPTY_STRING
@@ -173,8 +175,9 @@ Interface method that provides a "deserialization hook" for a custom type `T` to
 The `T` and `S` types must correspond to the definitions used in `ArrowTypes.ArrowType(::Type{T}) = S`. This is a paired method
 with [`ArrowTypes.toarrow`](@ref).
 
-The default definition is `ArrowTypes.fromarrow(::Type{T}, x) = T(x)`, so if that works for a custom type already, no additional
-overload is necessary.
+By default, values already of the requested type pass through unchanged. For other
+values, `Union{Missing,T}` delegates to `fromarrow(T, x)`. The usual fallback is
+`T(x)`, with named tuples passed as positional fields.
 A few `ArrowKind`s have/allow slightly more custom overloads for their `fromarrow` methods:
   * `ListKind{true}`: for `String` types, they may overload `fromarrow(::Type{T}, ptr::Ptr{UInt8}, len::Int) = ...` to avoid
      materializing a `String`
@@ -189,13 +192,16 @@ A few `ArrowKind`s have/allow slightly more custom overloads for their `fromarro
      in a manner that is agnostic to the field order used by the serializer. When implemented, `fromarrowstruct` takes precedence over `fromarrow` in `StructKind` deserialization.
 """
 function fromarrow end
-fromarrow(::Type{T}, x::T) where {T} = x
 fromarrow(::Type{T}, x...) where {T} = T(x...)
-fromarrow(::Type{Union{Missing,T}}, ::Missing) where {T} = missing
-fromarrow(::Type{Union{Missing,T}}, x::T) where {T} = x
-fromarrow(::Type{Union{Missing,T}}, x::T) where {T<:NamedTuple} = x # ambiguity fix
-fromarrow(::Type{Union{Missing,T}}, x) where {T} = fromarrow(T, x)
-fromarrow(::Type{Union{Missing,T}}, x::NamedTuple) where {T} = fromarrow(T, x) # ambiguity fix
+function fromarrow(::Type{T}, x) where {T}
+    x isa T && return x
+    T isa Union && Missing <: T && return fromarrow(Base.nonmissingtype(T), x)
+    return _fromarrow(T, x)
+end
+
+# Keep storage-specific fallbacks separate so they don't compete with
+# a package's fromarrow(::Type{MyType}, x) method.
+_fromarrow(::Type{T}, x) where {T} = T(x)
 
 "NullKind data is not stored physically — the value is constant, so only the length is needed."
 struct NullKind <: ArrowKind end
@@ -239,12 +245,14 @@ ArrowKind(::Type{<:Base.CodeUnits}) = ListKind{true}()
 
 fromarrow(::Type{T}, ptr::Ptr{UInt8}, len::Int) where {T} =
     fromarrow(T, unsafe_string(ptr, len))
-fromarrow(::Type{T}, x) where {T<:Base.CodeUnits} = Base.CodeUnits(x)
-# Ambiguity fixes against the generic identity, vector, and struct methods.
-fromarrow(::Type{A}, x::A) where {A<:Base.CodeUnits{T}} where {T} = x
-fromarrow(::Type{A}, x::AbstractVector{T}) where {A<:Base.CodeUnits{T}} where {T} =
-    Base.CodeUnits(String(copyto!(Vector{T}(undef, length(x)), x)))
-fromarrow(::Type{T}, x::NamedTuple) where {T<:Base.CodeUnits} = Base.CodeUnits(x)
+function fromarrow(::Type{T}, x) where {T<:Base.CodeUnits}
+    x isa T && return x
+    # String takes ownership of a byte vector. Keep the input intact.
+    s = x isa AbstractVector{UInt8} ? String(collect(x)) : x
+    return _codeunits(T, s)::T
+end
+_codeunits(::Type{Base.CodeUnits{U,S}}, s) where {U,S} = Base.CodeUnits(convert(S, s))
+_codeunits(T, s) = Base.CodeUnits(s)
 
 ArrowType(::Type{Symbol}) = String
 toarrow(x::Symbol) = String(x)
@@ -257,8 +265,7 @@ _symbol(ptr, len) = ccall(:jl_symbol_n, Ref{Symbol}, (Ptr{UInt8}, Int), ptr, len
 fromarrow(::Type{Symbol}, ptr::Ptr{UInt8}, len::Int) = _symbol(ptr, len)
 
 ArrowKind(::Type{<:AbstractArray}) = ListKind()
-fromarrow(::Type{A}, x::A) where {A<:AbstractVector{T}} where {T} = x
-fromarrow(::Type{A}, x::AbstractVector{T}) where {A<:AbstractVector{T}} where {T} =
+_fromarrow(::Type{A}, x::AbstractVector{T}) where {A<:AbstractVector{T}} where {T} =
     convert(A, x)
 ArrowKind(::Type{<:AbstractSet}) = ListKind()
 ArrowType(::Type{T}) where {T<:AbstractSet{S}} where {S} = Vector{S}
@@ -266,9 +273,7 @@ toarrow(x::AbstractSet) = collect(x)
 const SET = Symbol("JuliaLang.Set")
 arrowname(::Type{<:AbstractSet}) = SET
 JuliaType(::Val{SET}, ::Type{T}) where {T<:AbstractVector{S}} where {S} = Set{S}
-fromarrow(::Type{T}, x) where {T<:AbstractSet} = T(x)
-fromarrow(::Type{T}, x::T) where {T<:AbstractSet} = x # ambiguity fix
-fromarrow(::Type{T}, x::NamedTuple) where {T<:AbstractSet} = T(x) # ambiguity fix
+_fromarrow(::Type{T}, x::NamedTuple) where {T<:AbstractSet} = T(x)
 
 "FixedSizeListKind data are stored in a single contiguous buffer; individual elements can be computed based on the fixed size of the lists"
 struct FixedSizeListKind{N,T} <: ArrowKind end
@@ -336,12 +341,7 @@ forwards to `fromarrow(T, x...)`.
 """
 @inline fromarrowstruct(T::Type, ::Val, x...) = fromarrow(T, x...)
 
-fromarrow(
-    ::Type{NamedTuple{names,types}},
-    x::NamedTuple{names,types},
-) where {names,types<:Tuple} = x
-fromarrow(::Type{T}, x::NamedTuple) where {T} = fromarrow(T, Tuple(x)...)
-fromarrow(::Type{Any}, x::NamedTuple) = x # ambiguity fix
+_fromarrow(::Type{T}, x::NamedTuple) where {T} = fromarrow(T, Tuple(x)...)
 
 ArrowKind(::Type{<:Tuple}) = StructKind()
 ArrowKind(::Type{Tuple{}}) = StructKind()
