@@ -87,7 +87,7 @@ same type unless the table says otherwise.
 | `Durations.Duration` | Interval(month-day-nano) | `Durations.Duration` |
 | `DataDecimals.Decimal{P,S}` | Decimal128(P, S), or Decimal256 when P > 38 | `Decimal{P,S}`, stored in `Int128` or `Int256` |
 | `PooledArray`, `CategoricalArray` | Dictionary of the pool's values; ordered if the array is | an `Arrow.DictEncoded` column |
-| [`Arrow.RunEndEncode`](@ref) | Run-end encoding of the values' type | an `Arrow.RunEndEncoded` column |
+| [`Arrow.RunEndEncode`](@ref) | Run-end encoding of the values' type | an `Arrow.RunEndEncoded` column ([Run-end encoding](@ref)) |
 | `AbstractVector{T}` | List | `ListValue{T}` |
 | `NTuple{N,T}` | FixedSizeList(N) | `NTuple{N,T}` |
 | other `Tuple`s | Struct with fields `1`, `2`, ..., labelled | the same type |

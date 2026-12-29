@@ -16,7 +16,7 @@
 
 # Writing Julia columns run-end encoded (`Arrow.RunEndEncode`).
 
-using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, CategoricalArrays
+using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, CategoricalArrays, DataAPI
 
 @testset "run-end encoded writes" begin
     AC = Arrow.AC
@@ -78,6 +78,30 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, CategoricalArrays
         end
     end
 
+    @testset "values stored as Null, and unions" begin
+        for v in ([nothing, nothing], Union{Nothing,Int}[1, nothing, nothing])
+            bytes = marked(v)
+            x = Arrow.Table(bytes).x
+            @test isequal(collect(x), v) && eltype(x) == eltype(v)
+            @test isequal(collect(Arrow.Table(bytesof(Arrow.Table(bytes))).x), v)
+        end
+        x = Arrow.Table(marked(Union{Int,Float64}[1, 2.5, 2.5])).x
+        @test x == [1, 2.5, 2.5] && eltype(x) == Union{Int,Float64}
+    end
+
+    @testset "missing values in a later batch only" begin
+        for v in (
+            categorical(["a", "a", missing]),
+            categorical(["a", "a", missing, "b"]),
+            PooledArray(["a", "a", missing, "b"]),
+        )
+            for x in (Arrow.RunEndEncode(v), v)
+                bytes = bytesof((; x); batchsize=2)
+                @test isequal(collect(Arrow.Table(bytes).x), collect(v))
+            end
+        end
+    end
+
     @testset "the schema decides a later table's encoding" begin
         io = IOBuffer()
         Arrow.Writer(io) do w
@@ -107,5 +131,23 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, CategoricalArrays
         Arrow.write(io, (; x=Arrow.RunEndEncode([1, 1])); file=false)
         Arrow.append(io, (; x=[2, 2]))
         @test Arrow.Table(take!(io)).x == [1, 1, 2, 2]
+        # A later Arrow table, under a writer that encodes dictionaries.
+        for dictencode in (true, :x)
+            io = IOBuffer()
+            Arrow.Writer(io; dictencode) do w
+                Arrow.write(w, (; x=Arrow.RunEndEncode([1, 1])))
+                Arrow.write(w, Arrow.Table(bytesof((; x=[2, 2]))))
+            end
+            bytes = take!(io)
+            @test fieldof(bytes).type isa AC.RunEndEncodedType
+            @test Arrow.Table(bytes).x == [1, 1, 2, 2]
+        end
+        # An empty marked column still adds its categories to a dictionary.
+        io = IOBuffer()
+        Arrow.Writer(io; file=false) do w
+            Arrow.write(w, (; x=Arrow.DictEncode(["a"])))
+            Arrow.write(w, (; x=Arrow.RunEndEncode(categorical(String[]; levels=["b"]))))
+        end
+        @test DataAPI.levels(Arrow.Table(take!(io)).x) == ["a", "b"]
     end
 end

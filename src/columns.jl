@@ -1687,6 +1687,9 @@ end
 # data that holds nulls a non-nullable declaration did not admit widens the
 # column, as on every other read path.
 function _vieweltype(f::AC.Field, datas, ctx::_ViewContext)
+    # A run-end column's rows are its values.
+    f.type isa AC.RunEndEncodedType &&
+        return _vieweltype(f.children[2], _childdatas(datas, 2), ctx)
     B = _viewbasetype(f, ctx, datas)
     B === Missing && return Missing
     # A union has no validity of its own: its children's types carry nulls.

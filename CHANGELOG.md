@@ -25,6 +25,15 @@
 
 - `Arrow.RunEndEncode(v)` marks a column to write run-end encoded.
 
+### Fixed
+
+- Run-end encoded `nothing`s, and other values stored as Arrow Null, read as themselves
+  instead of `missing`. A run-end encoded union without nulls reads without `Missing` in
+  its element type.
+- A `CategoricalArray` whose missing values are not in its first record batch writes; its
+  later batches were an error. A column that allows missing values is nullable, whether
+  or not it holds any.
+
 ## 3.0.0 - Unreleased
 
 Arrow.jl 3.0 is a new implementation of the reader, the writer, and the C data

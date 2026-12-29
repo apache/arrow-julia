@@ -1279,7 +1279,8 @@ function _arrowtypesstoragevalue(
     rawdomain::Bool=false,
 )
     t = f.type
-    x === missing && return missing
+    # A run-end column's nulls are its values', which may stand for `nothing`.
+    x === missing && !(t isa AC.RunEndEncodedType) && return missing
     if t isa AC.DictionaryType
         vf = _arrowtypesdictvaluefield(ctx, f, t)
         t.values === nothing ||

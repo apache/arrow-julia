@@ -3598,21 +3598,18 @@ function _runendparts(name, runfield::AC.Field, valuespec, E::Type, v, context)
     valuefield, valuedata = _constructpart(valuespec, runvalues; context)
     # Neighbouring runs whose values are stored alike are one run.
     selected = Int[]
-    ends = RT[]
     previous = nothing
     for i = 1:(valuedata.len)
         key = _storedkey(valuefield, valuedata, Int64(i))
-        if i > 1 && isequal(key, previous)
-            ends[end] = runends[i]
-        else
+        if i == 1 || !isequal(key, previous)
             push!(selected, i)
-            push!(ends, runends[i])
         end
+        runends[length(selected)] = runends[i]
         previous = key
     end
     if length(selected) < valuedata.len
         valuedata = _takerows(valuefield, valuedata, selected)
-        runends = ends
+        resize!(runends, length(selected))
     end
     builtrunfield, runenddata = _constructpart(runfield, runends; context)
     d = AC.ArrayData(
@@ -4193,13 +4190,12 @@ function _refpoolvalues(x::AbstractVector)
     unwrap =
         !mapped &&
         _uninferred(any, v -> v !== missing && DataAPI.unwrap(v) !== v, pool)::Bool
-    values = unwrap ? [DataAPI.unwrap(v) for v in x] : x
-    hint = Base.nonmissingtype(_eltypeof(values))[]
     # Iterate: CategoricalArrays' ref pool is indexed from zero.
-    for v in pool
-        v === missing || push!(hint, unwrap ? DataAPI.unwrap(v) : v)
-    end
-    return values, hint
+    unwrap || return x, T[v for v in pool if v !== missing]
+    # The pool, not the rows, gives the type: every batch's rows then have it.
+    hint = [DataAPI.unwrap(v) for v in pool if v !== missing]
+    E = Missing <: _eltypeof(x) ? Union{Missing,eltype(hint)} : eltype(hint)
+    return E[DataAPI.unwrap(v) for v in x], hint
 end
 
 """

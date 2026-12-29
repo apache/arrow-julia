@@ -40,9 +40,10 @@ Base.getindex(d::DictEncode, i::Int) = d.data[i]
 
 Mark a column for run-end encoding in [`Arrow.write`](@ref): each run of equal
 neighbouring values is stored once, with the row it ends at, which saves space in
-sorted or slowly changing columns. It reads back as an
-[`Arrow.RunEndEncoded`](@ref) column. Run ends are `Int32`s. `dictencode` does
-not apply to a marked column.
+sorted or slowly changing columns. A record batch of it reads back as an
+[`Arrow.RunEndEncoded`](@ref) column, or as a plain `Vector` when its values
+convert as they are read (`Symbol`s, `UUID`s). Run ends are `Int32`s.
+`dictencode` does not apply to a marked column.
 """
 struct RunEndEncode{T,V<:AbstractVector{T}} <: AbstractVector{T}
     data::V
@@ -626,6 +627,17 @@ Base.@nospecializeinfer function _writepartition!(
                 "column of a table must have the same length",
             ),
         )
+    end
+    # The schema decides the encoding of a later table's columns.
+    if w.st !== nothing
+        for (j, f) in enumerate((w.schema::AC.Schema).fields)
+            col = columns[j]
+            if f.type isa AC.RunEndEncodedType
+                col isa RunEndEncode || (columns[j] = RunEndEncode(col))
+            elseif col isa RunEndEncode
+                columns[j] = col.data
+            end
+        end
     end
     # The first partition fixes the schema. Later empty partitions can
     # still contribute unused categories to an IPC dictionary.
@@ -1731,12 +1743,6 @@ function _conformcolumn(
     growth=nothing,
     nullhint::String="",
 )
-    # The schema decides the encoding of a later table's column.
-    if expected.type isa AC.RunEndEncodedType
-        col isa RunEndEncode || (col = RunEndEncode(col))
-    elseif col isa RunEndEncode
-        col = col.data
-    end
     dictmismatch = nothing
     if expected.type isa AC.DictionaryType && written !== nothing
         conformed, dictmismatch =
