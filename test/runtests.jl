@@ -24,6 +24,7 @@ include("core_tests.jl")
 # The public facade (Arrow.Table / Arrow.Stream / Arrow.write).
 include("facade_tests.jl")
 include("nestedvalues_tests.jl")
+include("labelled_children_tests.jl")
 include("nested_writes_tests.jl")
 include("sharedvalues.jl")
 

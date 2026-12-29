@@ -82,7 +82,21 @@ nested public values that mirrored it — is removed.
   extension-labeled field routes through the ArrowTypes contract
   (`ArrowType(T)`-declared storage views); registered mappings written
   against that interface keep working unchanged. The boundary is the
-  extension label, as before.
+  extension label. Before building the parent rows, `_planlabels!` marks
+  the physical slots reached by the selected rows and counts distinct new
+  Symbol values. Batches sharing a dictionary pool contribute to the same
+  mask. A replacement pool has its own mask. Then `_convertlabels!` converts
+  each reachable slot once under the ArrowTypes cache lock. Parent columns
+  can now build their typed rows in parallel. Hidden slots repeat a live
+  value or the child is empty when none exists. A column's own dictionary
+  converts and keeps every level; a labelled dictionary below the top level
+  keeps only reachable levels, in storage order, and remaps its codes.
+  Labelled columns of fixed-width values, of
+  `Symbol`s, and of structs of such columns convert in one compiled loop over
+  typed storage columns (`_liftcolumn`); the rest convert row by row
+  (`_arrowtypescolumn`), under the per-value reserves described below.
+  List views pay for the sum of their selected lengths, including overlaps,
+  both for the gather indices and for the values they copy.
 
 * **The allocation budget covers the dynamic rows' overhead, not just their
   payload.** The per-row builders run dynamically typed, so each value

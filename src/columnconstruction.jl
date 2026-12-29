@@ -800,9 +800,12 @@ function _structpart(spec, v::AbstractVector, context)
     present = Bool[x !== missing for x in v]
     nc = count(!, present)
     _checknulls(spec, nc)
-    # Retained rows are typed NamedTuples with the field's names, or rows
-    # materialized under labels (ordered `Pair` vectors).
-    typed = R <: NamedTuple && isconcretetype(R) || !(spec isa AC.Field)
+    # Retained rows are of one struct type (a `NamedTuple`, a `Tuple`, or a type
+    # written by its fields) with the field's names, or untyped rows (ordered
+    # `Pair` vectors).
+    typed =
+        !(spec isa AC.Field) ||
+        isconcretetype(R) && isstructtype(R) && !(R <: AbstractVector)
     if spec isa AC.Field
         typed ? _checkrownames(spec, R) : _validateretainedstructrows(spec, v)
     end
@@ -836,6 +839,9 @@ end
 # A struct column read from Arrow writes its children as stored, slots under
 # null rows included, so no child needs hiding.
 function _structpart(spec, @nospecialize(v::StructVector), context)
+    # All-null structs may have no stored child slots. Rebuild their
+    # placeholders using the same rules as a fresh column of missing rows.
+    !isempty(v) && any(isempty, v.children) && return _structpart(spec, collect(v), context)
     R = Base.nonmissingtype(_eltypeof(v))
     spec isa AC.Field && _checkrownames(spec, R)
     n = length(v)
@@ -962,7 +968,7 @@ function _mappart(spec, v::AbstractVector, context)
     # repeated keys of one row. Keys stored as themselves keep a row's
     # repeated keys, which Arrow maps (and `Arrow.MapValue` rows) allow.
     if _writerneedstype!(context, KK) || _arrowtypesextension(kf) !== nothing
-        _validatemapphysicalkeys(name, kf, kd, entries, offsets)
+        _validatemapphysicalkeys(name, kf, kd, _ChildValues{KK,1}(entries), offsets)
     end
     return _mapcolumn(spec, v, offsets, validity, nc, length(entries), kf, kd, vf, vd)
 end
@@ -973,8 +979,10 @@ function _mappart(spec, @nospecialize(v::MapVector), context)
     offsets, validity, nc = _listoffsets(name, v, Int32, _pool(context))
     _checknulls(spec, nc)
     lo, hi = GC.@preserve v Int(v.offsets[1]), Int(v.offsets[end])
-    kf, kd =
-        _constructpart(_entryspec(spec, 1, "key"), _childslice(v.keys, lo, hi); context)
+    keys = _childslice(v.keys, lo, hi)
+    kf, kd = _constructpart(_entryspec(spec, 1, "key"), keys; context)
+    _arrowtypesextension(kf) === nothing ||
+        _validatemapphysicalkeys(name, kf, kd, keys, offsets)
     vf, vd =
         _constructpart(_entryspec(spec, 2, "value"), _childslice(v.values, lo, hi); context)
     return _mapcolumn(spec, v, offsets, validity, nc, hi - lo, kf, kd, vf, vd)
@@ -3546,7 +3554,7 @@ function _validatemapphysicalkeys(
     name::String,
     keyfield::AC.Field,
     keydata::AC.ArrayData,
-    entries,
+    keys::AbstractVector,
     offsets,
 )
     for row = 1:(length(offsets) - 1)
@@ -3554,8 +3562,7 @@ function _validatemapphysicalkeys(
         for index = (Int(offsets[row]) + 1):Int(offsets[row + 1])
             key = _storedkey(keyfield, keydata, Int64(index))
             previous = get!(seen, key, index)
-            if previous != index &&
-               !_samecategory(first(entries[previous]), first(entries[index]))
+            if previous != index && !_samecategory(keys[previous], keys[index])
                 throw(
                     ArgumentError(
                         "column $name row $row has duplicate physical Map key storage",

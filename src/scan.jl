@@ -1764,8 +1764,11 @@ struct _ScanContext
     lock::ReentrantLock
 end
 
-_ScanContext(views::_ViewContext, arrowtypes) =
-    _ScanContext(views, arrowtypes, ReentrantLock())
+function _ScanContext(views::_ViewContext, arrowtypes)
+    lock = ReentrantLock()
+    views = _ViewContext(views, _LabelContext(arrowtypes, lock))
+    return _ScanContext(views, arrowtypes, lock)
+end
 
 """
 One decoded batch column of a scan, in the public domain: the view a full
@@ -1773,7 +1776,10 @@ read gives, or the materialized column.
 """
 function _scanbatchcolumn(f::AC.Field, d::AC.ArrayData, ctx::_ScanContext)
     _viewable(f) && return _viewcolumn(f, AC.ArrayData[d], ctx.views)
-    return @lock ctx.lock _facadesinglecolumn(f, d, ctx.arrowtypes)
+    return @lock ctx.lock begin
+        _planlabels!(ctx.views, f, d, nothing, Set{String}(); convert=false)
+        _facadesinglecolumn(f, d, ctx.arrowtypes)
+    end
 end
 
 # Rows `rows` of batch column `d` of field `f`, in memory the result owns: a
@@ -1948,6 +1954,11 @@ function _runscan(
     kept = Vector{Any}(nothing, n)
     # A filter with a window composes it over the qualifying rows, in order.
     windowed = b.filter !== nothing && (b.limit !== nothing || b.offset > 0)
+    # Without a window every filter batch will be visited. Plan labelled
+    # filters together before workers intern any of their Symbols. A filter
+    # with a window must still stop fetching as soon as its limit is met.
+    planfilters = !windowed && any(i -> _hasarrowtypesextension(fields[i]), filteridx)
+    filterdata = planfilters ? Vector{Vector{Any}}(undef, n) : nothing
     skip = Ref(Int64(b.offset))
     take = Ref(b.limit === nothing ? Int64(-1) : Int64(b.limit))
     # Output columns of the fields `idxs` keep record `k`'s rows: a raw
@@ -1961,14 +1972,17 @@ function _runscan(
             d = cols[i]::ArrayData
             parts[c, k] =
                 raw[c] ? _rowsof(_rawbatchcolumn(fields[i], d, ctx.views.budget), rows) :
-                built === nothing ? _keptcolumn(fields[i], d, rows, ctx) :
-                _rowsof(built[i], rows)
+                built !== nothing ? _rowsof(built[i], rows) :
+                _hasarrowtypesextension(fields[i]) ? d :
+                _keptcolumn(fields[i], d, rows, ctx)
         end
         return nothing
     end
     function first!(k, states, tasks)
         r = records[k]
-        cols = _decoderecord!(Vector{Any}(nothing, nf), dec, r, firstidx, states, tasks)
+        cols =
+            planfilters ? filterdata[k] :
+            _decoderecord!(Vector{Any}(nothing, nf), dec, r, firstidx, states, tasks)
         built = nothing
         rows = if b.filter === nothing
             windows === nothing ? (1:_rowcount(r)) : windows[k]
@@ -2028,6 +2042,36 @@ function _runscan(
     else
         ks = windows === nothing ? collect(1:n) : [k for k = 1:n if !isempty(windows[k])]
         _fetch!(bodies, ks, firstmask)
+        if planfilters
+            _chargevector!(budget, Any, n * nf, "filter batch columns")
+            _eachrecord(ks, budget, ntasks) do k, states, tasks
+                filterdata[k] = _decoderecord!(
+                    Vector{Any}(nothing, nf),
+                    dec,
+                    records[k],
+                    filteridx,
+                    states,
+                    tasks,
+                )
+            end
+            new = Set{String}()
+            for i in filteridx
+                f = fields[i]
+                _hasarrowtypesextension(f) || continue
+                viewable = _viewable(f)
+                for k in ks
+                    _planlabels!(
+                        ctx.views,
+                        f,
+                        filterdata[k][i],
+                        nothing,
+                        new;
+                        convert=viewable,
+                    )
+                end
+            end
+            _convertlabels!(ctx.views)
+        end
         _eachrecord(first!, ks, budget, ntasks)
         if !isempty(restidx)
             ks = [k for k in ks if kept[k] !== nothing]
@@ -2035,6 +2079,10 @@ function _runscan(
             _eachrecord(rest!, ks, budget, ntasks)
         end
     end
+    # Defer labelled outputs until the filter/window has selected their
+    # rows in every batch. Filter columns themselves were already built.
+    any(i -> _hasarrowtypesextension(fields[i]), outidx) &&
+        _keptlabels!(parts, kept, outidx, fields, ctx)
     columns = Vector{AbstractVector}(undef, length(outidx))
     for c in eachindex(outidx)
         ps = Any[p for p in view(parts, c, :) if p !== nothing]
@@ -2047,6 +2095,46 @@ function _runscan(
     end
     windowed && (skipped = Int(b.offset - skip[]))
     return columns, nrows, skipped
+end
+
+function _keptlabels!(parts, kept, outidx, fields, ctx)
+    views = ctx.views
+    new = Set{String}()
+    for c in eachindex(outidx), k in eachindex(kept)
+        d = parts[c, k]
+        d isa AC.ArrayData || continue
+        f, rows = fields[outidx[c]], kept[k]
+        live = nothing
+        if length(rows) != d.len
+            live = _livememory(d.len, views.budget)
+            live[rows] .= true
+        end
+        convert = _viewable(f) || _labelled(f, views)
+        _planlabels!(views, f, d, convert ? live : nothing, new; convert)
+    end
+    _convertlabels!(views)
+    for c in eachindex(outidx)
+        f = fields[outidx[c]]
+        datas = AC.ArrayData[d for d in view(parts, c, :) if d isa AC.ArrayData]
+        isempty(datas) && continue
+        typed = _viewable(f) || _labelled(f, views)
+        T = typed ? _vieweltype(f, datas, views) : Any
+        for k in eachindex(kept)
+            d = parts[c, k]
+            d isa AC.ArrayData || continue
+            col = typed ? _viewcolumn(f, [d], views, T) : _scanbatchcolumn(f, d, ctx)
+            _chargeexact!(
+                views.budget,
+                _eltypeof(col),
+                length(kept[k]),
+                "selected labelled rows",
+            )
+            values = _rowsof(col, kept[k])
+            parts[c, k] =
+                typed && _eltypeof(values) !== T ? _typedvalues(T, values, views.budget) :
+                values
+        end
+    end
 end
 
 """
@@ -2099,10 +2187,31 @@ function _scantable(
     for (i, bc) in enumerate(b.columns)
         f = fields[bc.index]
         f.type isa DictionaryType && _keepsfield(bc, precols[i]) || continue
+        # A labelled pool was already converted while building the column.
+        # Re-reading its storage here would call hooks twice and restore
+        # untyped rows. No batch built the pool of a column without rows.
+        typed = _viewable(f)
+        labelled = typed && _hasarrowtypesextension(f)
+        if labelled && nrows > 0
+            col = precols[i]
+            if col isa DictEncoded
+                pools[i] = col.pool
+            elseif col isa ChainedVector &&
+                   !isempty(col.arrays) &&
+                   all(x -> x isa DictEncoded, col.arrays)
+                snapshots = AbstractVector[]
+                for chunk in col.arrays
+                    isempty(snapshots) || last(snapshots) !== chunk.pool || continue
+                    push!(snapshots, chunk.pool)
+                end
+                pools[i] = _mergecategorypools(snapshots; widen=true, budget)
+            end
+            continue
+        end
         dictionaries = _dictionariesof(dec, records, bc.index)
         pool = _retainedpool(f, dictionaries, ctx)
         pools[i] = pool
-        if nrows == 0 && !isempty(dictionaries) && _viewable(f)
+        if nrows == 0 && !isempty(dictionaries) && typed && !labelled
             columns[i] = _emptydictcolumn(f.type, _eltypeof(columns[i]), pool, budget)
         end
     end

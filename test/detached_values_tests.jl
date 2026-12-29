@@ -218,7 +218,8 @@ end
         @test isempty(copy(table).x)
         @test isempty(roundtrip(table).x)
     end
-    materialized = Arrow.Table(take!(Arrow.tobuffer((; x=[Int128[1, 2]]))))
+    # Rows that do not borrow the input are not copied again.
+    materialized = Arrow.Table(take!(Arrow.tobuffer((; x=[Set([1, 2])]))))
     @test copy(materialized).x[1] === materialized.x[1]
 end
 

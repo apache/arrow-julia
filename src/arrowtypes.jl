@@ -136,13 +136,17 @@ function _facadefromarrow(T::Type, f::AC.Field, storage)
     name = _fieldmetavalue(f, _EXTENSION_NAME_KEY)
     (name === nothing || _facadejuliatype(name, typeof(storage)) !== T) && return nothing
     # `storage`'s type is known at run time; see `_uninferred`.
-    T === UUIDs.UUID &&
-        return UUIDs.UUID(ntoh(_uninferred(ArrowTypes._cast, UInt128, storage)::UInt128))
-    T === Bool && return storage != 0
-    T <: Union{Int128,UInt128} && return _uninferred(ArrowTypes._cast, T, storage)
-    T <: Union{Dates.Month,Dates.Year} && return convert(T, Dates.Month(storage))
-    return convert(T, storage)
+    return _uninferred(_facadevalue, T, storage)
 end
+
+_facadevalue(::Type{UUIDs.UUID}, storage) =
+    UUIDs.UUID(ntoh(ArrowTypes._cast(UInt128, storage)))
+_facadevalue(::Type{Bool}, storage) = storage != 0
+_facadevalue(::Type{T}, storage) where {T<:Union{Int128,UInt128}} =
+    ArrowTypes._cast(T, storage)
+_facadevalue(::Type{T}, storage) where {T<:Union{Dates.Month,Dates.Year}} =
+    convert(T, Dates.Month(storage))
+_facadevalue(::Type{T}, storage) where {T} = convert(T, storage)
 
 function _withoutownextension(f::AC.Field, t::AC.ArrowType=f.type; nullable=f.nullable)
     metadata =
@@ -1584,15 +1588,19 @@ function _arrowtypesfromarrow(ctx::_ArrowTypesContext, T, f::AC.Field, storage)
             AC.checked_mul(Int64(length(storage)), Int64(160)),
             "ArrowTypes struct hook dispatch",
         )
-        values = Tuple(storage)
-        if isdefined(ArrowTypes, :fromarrowstruct)
-            fromstruct = getfield(ArrowTypes, :fromarrowstruct)
-            applicable(fromstruct, T, Val(names), values...) &&
-                return fromstruct(T, Val(names), values...)
-        end
-        return ArrowTypes.fromarrow(T, values...)
+        return _fromarrowstruct(T, Val(names), Tuple(storage))
     end
     return ArrowTypes.fromarrow(T, storage)
+end
+
+# Older ArrowTypes 2.x releases provide only the positional hook.
+@inline function _fromarrowstruct(::Type{T}, names, values::Tuple) where {T}
+    if isdefined(ArrowTypes, :fromarrowstruct)
+        fromstruct = getfield(ArrowTypes, :fromarrowstruct)
+        applicable(fromstruct, T, names, values...) &&
+            return fromstruct(T, names, values...)
+    end
+    return ArrowTypes.fromarrow(T, values...)
 end
 
 function _arrowtypesvalue(ctx::_ArrowTypesContext, f::AC.Field, x)
@@ -1662,7 +1670,7 @@ function _liftsymbol!(ctx::_ArrowTypesContext, s::AbstractString, name::Abstract
     symbol = _existingjlsymbol(s)
     symbol === nothing || return symbol
     occursin('\0', s) && _symbolnulerror(ctx, s, name)
-    # Top-level columns were counted before conversion (`_checknewsymbols`).
+    # A labelled column was counted before conversion (`_checknewsymbols`).
     ctx.newsymbols < _maxnewsymbols(ctx) || _symbollimiterror(ctx, name, false)
     ctx.budget === nothing ||
         _charge!(ctx.budget, Int64(ncodeunits(s)), "interned Symbol values")
@@ -1684,8 +1692,12 @@ end
 @noinline function _symbollimiterror(ctx::_ArrowTypesContext, name, column::Bool)
     limit = _maxnewsymbols(ctx)
     # `repr` of a Symbol runs Base code that other packages invalidate.
-    sym = _uninferred(repr, Symbol(name))::String
-    hint = column ? ", or read the column as strings with select=[$sym => String]" : ""
+    hint = if column
+        sym = _uninferred(repr, Symbol(name))::String
+        ", or read the column as strings with select=[$sym => String]"
+    else
+        ""
+    end
     throw(
         AC.ValidationError(
             "$(column ? "column" : "field") $name holds more than $limit Symbol values " *
@@ -1698,23 +1710,29 @@ end
 
 # A JuliaLang.Symbol column's new names, counted (deduplicated) before any
 # is created, so a refused read leaves no Symbols behind.
-function _checknewsymbols(ctx::_ArrowTypesContext, f::AC.Field, col::AbstractVector)
+function _checknewsymbols(
+    ctx::_ArrowTypesContext,
+    f::AC.Field,
+    col::AbstractVector;
+    nested::Bool,
+    new::Set{String}=Set{String}(),
+    live=nothing,
+)
     limit = _maxnewsymbols(ctx) - ctx.newsymbols
-    new = Set{String}()
-    charged = Int64(0)
-    for x in col
+    for i in eachindex(col)
+        live === nothing || live[i] || continue
+        x = col[i]
         x isa AbstractString || continue
+        x = String(x)::String
         _existingjlsymbol(x) === nothing || continue
         occursin('\0', x) && _symbolnulerror(ctx, x, f.name)
         x in new && continue
-        length(new) < limit || _symbollimiterror(ctx, f.name, true)
-        # The set's entry and its copy of the name, returned below.
-        bytes = Int64(ncodeunits(x) + 64)
-        ctx.budget === nothing || _charge!(ctx.budget, bytes, "new Symbol name count")
-        charged += bytes
-        push!(new, String(x))
+        length(new) < limit || _symbollimiterror(ctx, f.name, !nested)
+        ncodeunits(x) <= _MAX_ARROWTYPE_SCHEMA_NAME_BYTES ||
+            throw(ValidationError("field $(f.name) holds an oversized Symbol"))
+        _chargedictentry!(ctx.budget, String, Nothing, "new Symbol name count")
+        push!(new, x)
     end
-    ctx.budget === nothing || _refund!(ctx.budget, charged)
     return nothing
 end
 
@@ -1725,7 +1743,8 @@ end
 function _arrowtypescolumn(
     f::AC.Field,
     col::AbstractVector,
-    ctx::_ArrowTypesContext=_ArrowTypesContext(),
+    ctx::_ArrowTypesContext=_ArrowTypesContext();
+    nested::Bool=false,
 )
     has_label, target, _ = _arrowtypestarget(ctx, f)
     has_registered_child = any(
@@ -1749,7 +1768,7 @@ function _arrowtypescolumn(
         # lifting below, which converts its raw-domain leaves in place.
         return _publiccolumn(f, _postconvertfield(f, col, ctx.budget), ctx.budget)
     end
-    target === Symbol && _checknewsymbols(ctx, f, col)
+    target === Symbol && _checknewsymbols(ctx, f, col; nested)
     _chargevector!(ctx.budget, Any, length(col), "ArrowTypes lifting workspace")
     # `f` is an immutable struct held inline in this frame: box it once,
     # behind a call boundary the optimizer cannot fold away, so the dynamic
