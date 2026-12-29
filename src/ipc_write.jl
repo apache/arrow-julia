@@ -153,6 +153,7 @@ end
 # which changes the output, so which task compressed which buffer would show
 # in the bytes.
 function _lz4frame(s::EncodeState, raw::TS.Buffer, out::Vector{UInt8})
+    _load_lz4()
     c =
         s.level === nothing ? LZ4FrameCompressor() :
         LZ4FrameCompressor(; compressionlevel=s.level)
