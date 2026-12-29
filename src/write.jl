@@ -35,6 +35,22 @@ end
 Base.size(d::DictEncode) = size(d.data)
 Base.getindex(d::DictEncode, i::Int) = d.data[i]
 
+"""
+    Arrow.RunEndEncode(v)
+
+Mark a column for run-end encoding in [`Arrow.write`](@ref): each run of equal
+neighbouring values is stored once, with the row it ends at, which saves space in
+sorted or slowly changing columns. It reads back as an
+[`Arrow.RunEndEncoded`](@ref) column. Run ends are `Int32`s. `dictencode` does
+not apply to a marked column.
+"""
+struct RunEndEncode{T,V<:AbstractVector{T}} <: AbstractVector{T}
+    data::V
+end
+Base.size(r::RunEndEncode) = size(r.data)
+Base.axes(r::RunEndEncode) = axes(r.data)
+Base.@propagate_inbounds Base.getindex(r::RunEndEncode, i::Int) = r.data[i]
+
 include("columnconstruction.jl")
 
 """
@@ -627,7 +643,7 @@ Base.@nospecializeinfer function _writepartition!(
     for j in eachindex(columns)
         col = columns[j]
         encoded[j] &&
-            !(col isa DictEncode) &&
+            !(col isa Union{DictEncode,RunEndEncode}) &&
             !_uninferred(_hasrefpool, col)::Bool &&
             !_uuidvalues(col) &&
             (col = DictEncode(col))
@@ -956,6 +972,7 @@ function _narrowcolumn(name::String, @nospecialize(col::AbstractVector))
     anylists = T === Any || (T <: AbstractVector && eltype(T) === Any)
     # A dictionary column infers its abstract value type from its pool.
     col isa DictEncode && return anylists ? DictEncode(_narrowlists(col.data, name)) : col
+    col isa RunEndEncode && return RunEndEncode(_narrowcolumn(name, col.data))
     anylists && (col = _narrowlists(col, name))
     narrowed = _uninferred(
         _narrowabstractcolumn,
@@ -1551,6 +1568,8 @@ function _rowslice(@nospecialize(col::AbstractVector), r::UnitRange{Int})
 end
 _rowview(@nospecialize(col::AbstractVector), r) = view(col, r)
 _rowview(col::DictEncode, r) = DictEncode(_rowslice(col.data, r .- (firstindex(col) - 1)))
+_rowview(col::RunEndEncode, r) =
+    RunEndEncode(_rowslice(col.data, r .- (firstindex(col) - 1)))
 # A record batch that is exactly one of a chained column's arrays (one batch it
 # was read from, say) is that array.
 function _rowview(@nospecialize(col::ChainedVector), r)
@@ -1712,6 +1731,12 @@ function _conformcolumn(
     growth=nothing,
     nullhint::String="",
 )
+    # The schema decides the encoding of a later table's column.
+    if expected.type isa AC.RunEndEncodedType
+        col isa RunEndEncode || (col = RunEndEncode(col))
+    elseif col isa RunEndEncode
+        col = col.data
+    end
     dictmismatch = nothing
     if expected.type isa AC.DictionaryType && written !== nothing
         conformed, dictmismatch =
@@ -1951,6 +1976,10 @@ type, when every value converts exactly (`Int32` into `Int64`, `Float32` into
 """
 function _widenparts(expected::AC.Field, p)
     t = expected.type
+    if t isa AC.RunEndEncodedType && p isa RunEndEncode
+        widened = _widenparts(expected.children[2], p.data)
+        return widened === nothing ? nothing : RunEndEncode(widened)
+    end
     t isa Union{AC.IntType,AC.FloatType} || return nothing
     T = AC.juliatype(t)
     S = Base.nonmissingtype(eltype(p))

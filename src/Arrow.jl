@@ -142,6 +142,7 @@ AC.ValidationError
             :tobuffer,
             :getmetadata,
             :DictEncode,
+            :RunEndEncode,
             :AbstractArrowSource,
             :sourcelength,
             :readrange,

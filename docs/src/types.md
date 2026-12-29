@@ -87,6 +87,7 @@ same type unless the table says otherwise.
 | `Durations.Duration` | Interval(month-day-nano) | `Durations.Duration` |
 | `DataDecimals.Decimal{P,S}` | Decimal128(P, S), or Decimal256 when P > 38 | `Decimal{P,S}`, stored in `Int128` or `Int256` |
 | `PooledArray`, `CategoricalArray` | Dictionary of the pool's values; ordered if the array is | an `Arrow.DictEncoded` column |
+| [`Arrow.RunEndEncode`](@ref) | Run-end encoding of the values' type | an `Arrow.RunEndEncoded` column |
 | `AbstractVector{T}` | List | `ListValue{T}` |
 | `NTuple{N,T}` | FixedSizeList(N) | `NTuple{N,T}` |
 | other `Tuple`s | Struct with fields `1`, `2`, ..., labelled | the same type |
@@ -280,7 +281,7 @@ so some types change on the way back while the values stay equal:
 | Decimal32, Decimal64 | Decimal128 |
 | Dictionary with Int16-Int64 indices | Dictionary with the narrowest indices |
 | Ordered Dictionary | Dictionary, not ordered: a `PooledArray` has no order ([Dictionary columns](@ref) shows how to keep it) |
-| Run-end encoded | plain values |
+| Run-end encoded | plain values, unless marked with `Arrow.RunEndEncode` |
 | Sparse or dense Union | dense Union with a Null child |
 | `arrow.bool8`, `arrow.json` | Bool, Utf8 |
 | Interval(year-month or day-time) | Interval(month-day-nano) |

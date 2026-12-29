@@ -177,6 +177,22 @@ A stream [`Arrow.Writer`](@ref) created with `dictreplacement=true` instead repl
 dictionary with the next table's own values. The schema then declares the
 DictionaryReplacement feature, which some readers (nanoarrow) refuse.
 
+## Run-end encoding
+
+[`Arrow.RunEndEncode`](@ref) marks a column to store each run of equal neighbouring
+values once, with the row it ends at. It suits sorted columns and values that change
+rarely, such as a sensor's state:
+
+```@example writing
+Arrow.write(path, (state=Arrow.RunEndEncode(["on", "on", "on", "off"]), id=1:4))
+Arrow.Table(path).state
+```
+
+The column reads as an [`Arrow.RunEndEncoded`](@ref) column, and rewriting its table keeps
+the encoding. Values of any type that writes can be run-end encoded, missing ones too; run
+ends are `Int32`s, and `dictencode` does not apply to a marked column. Not every reader
+supports the encoding: pyarrow does, Polars 2.2 does not.
+
 ## Write in parts
 
 [`Arrow.Writer`](@ref) writes one output from several tables, such as batches that do

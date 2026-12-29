@@ -19,6 +19,12 @@
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `Arrow.RunEndEncode(v)` marks a column to write run-end encoded.
+
 ## 3.0.0 - Unreleased
 
 Arrow.jl 3.0 is a new implementation of the reader, the writer, and the C data
