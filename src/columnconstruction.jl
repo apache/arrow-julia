@@ -292,8 +292,13 @@ Base.@nospecializeinfer function _partof(
     @nospecialize(v::AbstractVector),
     context,
     narrowabstract::Bool,
+    labelnothing::Bool=true,
 )
     context === nothing && (context = _WriterContext())
+    if labelnothing && _holdsnothing(_eltypeof(v))
+        labelled = _nothingpart(name, v, context, narrowabstract)
+        labelled === nothing || return labelled
+    end
     if _eltypeof(v) === Any
         narrowed = _uninferred(_narrowlists, v, _errname(context, name))
         _eltypeof(narrowed) === Any && throw(
@@ -302,7 +307,8 @@ Base.@nospecializeinfer function _partof(
                 "be narrowed to a writable Arrow column; give it a concrete element type",
             ),
         )
-        return _constructpart(name, narrowed; context)
+        return labelnothing ? _constructpart(name, narrowed; context) :
+               _valuespart(name, narrowed, context)
     end
     nested = _uninferred(_nestedpart, name, v, context)
     nested === nothing || return nested
@@ -313,14 +319,83 @@ Base.@nospecializeinfer function _partof(
             # back to the original abstract declaration, so eltype may be
             # unchanged. One narrowing pass is enough; recursing on the same
             # declaration would loop.
-            _eltypeof(narrowed) === _eltypeof(v) ||
-                return _constructpart(name, narrowed; context, narrowabstract=false)
+            _eltypeof(narrowed) === _eltypeof(v) || return _uninferred(
+                _partof,
+                name,
+                narrowed,
+                context,
+                false,
+                labelnothing,
+            )::Tuple{AC.Field,AC.ArrayData}
         end
     end
     # The builders compile for the column's own type (see `_uninferred`).
     return _uninferred(_arrowtypes_needs, v, context)::Bool ?
            _uninferred(_constructarrowtypespart, name, v; context) :
            _constructnativepart(name, v; context)
+end
+
+# --- `nothing` as null -----------------------------------------------------------
+
+# Whether a column of element type `T` writes its `nothing`s as nulls: beside
+# `missing`, or without other values, they stay values of their own.
+_holdsnothing(::Type{T}) where {T} = Nothing <: T && T !== Nothing && !(Missing <: T)
+
+"The values of `data` with `missing` for each `nothing`."
+struct _NothingAsMissing{T,V<:AbstractVector} <: AbstractVector{T}
+    data::V
+end
+_NothingAsMissing(data::AbstractVector) =
+    _NothingAsMissing{Union{Missing,Base.nonnothingtype(_eltypeof(data))},typeof(data)}(
+        data,
+    )
+Base.IndexStyle(::Type{<:_NothingAsMissing}) = IndexLinear()
+Base.size(v::_NothingAsMissing) = (length(v.data),)
+Base.@propagate_inbounds function Base.getindex(v::_NothingAsMissing{T}, i::Int) where {T}
+    x = v.data[firstindex(v.data) + i - 1]
+    return (x === nothing ? missing : x)::T
+end
+_nothingasmissing(v::AbstractVector) = Nothing <: _eltypeof(v) ? _NothingAsMissing(v) : v
+_nothingasmissing(v::_NothingColumn) = v.data
+_nothingasmissing(v::DictEncode) = DictEncode(_nothingasmissing(v.data))
+
+"""
+The `Union{Nothing,T}` column `v` as a nullable `T` column whose field says that
+its nulls are `nothing`; nothing when `T`'s layout has no validity buffer (see
+`_nothinglayout`) or refuses missing values, and `v` writes as a union.
+"""
+function _nothingpart(
+    name::String,
+    @nospecialize(v::AbstractVector),
+    context,
+    narrowabstract,
+)
+    values = _uninferred(_nothingasmissing, v)::AbstractVector
+    f, d = try
+        _constructpart(name, values; context, narrowabstract)
+    catch err
+        err isa ArgumentError || rethrow()
+        return nothing
+    end
+    return _nothinglayout(f) ? (_withnothingnulls(f), d) : nothing
+end
+
+# The column `v`, whose `nothing`s are values of their own, not nulls.
+_valuespart(name::String, @nospecialize(v::AbstractVector), context) =
+    _uninferred(_partof, name, v, context, true, false)::Tuple{AC.Field,AC.ArrayData}
+
+# Values for a field whose nulls are `nothing`: a missing value has no place.
+function _checknomissing(f::AC.Field, v)
+    Missing <: _eltypeof(v) &&
+        _uninferred(any, ismissing, v)::Bool &&
+        throw(
+            ArgumentError(
+                "column $(f.name) holds missing values, but its field's nulls are " *
+                "`nothing` (it was written from a Union{Nothing,T} column); replace them " *
+                "with nothing, or write them as a fresh column",
+            ),
+        )
+    return nothing
 end
 
 # --- plain nested columns -------------------------------------------------------
@@ -677,7 +752,7 @@ function _holdsnull(f::AC.Field)
     t isa AC.UnionType && return _unionnullchild(f) !== nothing
     t isa AC.RunEndEncodedType && return _holdsnull(last(f.children))
     t isa AC.NullType && return _arrowtypesextension(f) === nothing
-    return f.nullable
+    return f.nullable && !_nullsarenothing(f)
 end
 
 """
@@ -721,6 +796,10 @@ function _hiddenchild(f::AC.Field, values, hidden::Int, context)
     hidden == length(values) && return _constructhiddenpart(f, hidden, context)
     _holdsnull(f) && return _constructpart(f, values; context)
     count(ismissing, values) == hidden || throw(_nonnullableerror(f.name))
+    if _nullsarenothing(f)
+        nulls = _uninferred(_nothingasmissing, values)::AbstractVector
+        return f, last(_constructpart(_withmissingnulls(f), nulls; context))
+    end
     if f.type isa AC.UnionType && f.type.mode == AC.DenseMode
         return _uninferred(
             _hiddendenseunion,
@@ -954,8 +1033,7 @@ function _mappart(spec, v::AbstractVector, context)
                 "so drop those entries or replace the key",
             ),
         )
-    kf, kd =
-        _constructpart(_entryspec(spec, 1, "key"), _ChildValues{KK,1}(entries); context)
+    kf, kd = _keypart(_entryspec(spec, 1, "key"), _ChildValues{KK,1}(entries), context)
     vf, vd =
         _constructpart(_entryspec(spec, 2, "value"), _ChildValues{V,2}(entries); context)
     # Distinct keys that an ArrowTypes mapping stores alike would read back as
@@ -973,12 +1051,16 @@ function _mappart(spec, @nospecialize(v::MapVector), context)
     offsets, validity, nc = _listoffsets(name, v, Int32, _pool(context))
     _checknulls(spec, nc)
     lo, hi = GC.@preserve v Int(v.offsets[1]), Int(v.offsets[end])
-    kf, kd =
-        _constructpart(_entryspec(spec, 1, "key"), _childslice(v.keys, lo, hi); context)
+    kf, kd = _keypart(_entryspec(spec, 1, "key"), _childslice(v.keys, lo, hi), context)
     vf, vd =
         _constructpart(_entryspec(spec, 2, "value"), _childslice(v.values, lo, hi); context)
     return _mapcolumn(spec, v, offsets, validity, nc, hi - lo, kf, kd, vf, vd)
 end
+
+# Arrow map keys cannot be null, so `nothing` keys write as a union.
+_keypart(spec, keys, context) =
+    spec isa String && Nothing <: _eltypeof(keys) ? _valuespart(spec, keys, context) :
+    _constructpart(spec, keys; context)
 
 function _mapcolumn(spec, @nospecialize(v), offsets, validity, nc, nentries, kf, kd, vf, vd)
     kf.nullable && throw(
@@ -1974,6 +2056,8 @@ function _mergemetapairs(base, extra; protectextension::Bool=false)
     for kv in extra
         key = String(first(kv))::String
         value = String(last(kv))::String
+        # What a column's nulls are follows from its values alone.
+        protectextension && key == _NULL_KEY && continue
         i = findfirst(p -> first(p) == key, out)
         if protectextension &&
            (key == _EXTENSION_NAME_KEY || key == _EXTENSION_METADATA_KEY) &&
@@ -3643,6 +3727,12 @@ Base.@nospecializeinfer function _retainedpartof(
 )
     # No value to build: an empty column is its field's empty data.
     isempty(v) && return _constructhiddenpart(f, 0, context)
+    if _nullsarenothing(f)
+        _checknomissing(f, v)
+        values = _uninferred(_nothingasmissing, v)::AbstractVector
+        rebuilt, d = _constructpart(_withmissingnulls(f), values; context)
+        return _withnothingnulls(rebuilt), d
+    end
     # Values of an abstract element type (a flattened list's, a struct field's)
     # narrow to the types they hold.
     _arrowtypesconcreteorunion(_eltypeof(v)) || (v = map(identity, v))
@@ -4158,7 +4248,8 @@ function _uuidvalues(x::AbstractVector)
 end
 _uuidvalues(::Any) = false
 _onlyuuids(x) =
-    all(y -> y === missing || y isa UUIDs.UUID, x) && any(y -> y isa UUIDs.UUID, x)
+    all(y -> y === missing || y === nothing || y isa UUIDs.UUID, x) &&
+    any(y -> y isa UUIDs.UUID, x)
 
 """
 The values and category pool of a ref-pool column. Pool values that are
@@ -4244,6 +4335,22 @@ function _constructcolumnparts(
     growable::Bool=false,
     pool=nothing,
 )
+    if retained === nothing ? _pooledintent(v, refpools) && _holdsnothing(_eltypeof(v)) :
+       _nullsarenothing(retained)
+        labelled = _nothingcolumnparts(
+            name,
+            v,
+            retained,
+            poolhint,
+            metadata;
+            refpools,
+            stringview,
+            largelists,
+            growable,
+            pool,
+        )
+        labelled === nothing || return labelled
+    end
     if retained !== nothing && _isbool8(retained)
         # arrow.bool8 reads as Bool; its storage is Int8 0 or 1.
         _, int8data = _constructcolumnparts(
@@ -4256,9 +4363,8 @@ function _constructcolumnparts(
     end
     fieldname = String(name)
     dictintent =
-        (retained !== nothing && retained.type isa AC.DictionaryType) ||
-        v isa DictEncode ||
-        (refpools && retained === nothing && _hasrefpool(v) && !_uuidvalues(v))
+        retained !== nothing && retained.type isa AC.DictionaryType ||
+        (retained === nothing || v isa DictEncode) && _pooledintent(v, refpools)
     # A dictionary's pool outlives its batch, so it never takes reused buffers.
     context =
         _WriterContext(fieldname; stringview, largelists, pool=dictintent ? nothing : pool)
@@ -4286,6 +4392,49 @@ function _constructcolumnparts(
             context,
         )::Tuple{AC.Field,AC.ArrayData}
     return _withfieldmetadata(field, metadata), data
+end
+
+# Whether a fresh column `v` writes dictionary-encoded.
+_pooledintent(v, refpools::Bool) =
+    v isa DictEncode || refpools && _hasrefpool(v) && !_uuidvalues(v)
+
+"""
+A column of `_constructcolumnparts` whose nulls are `nothing`: a retained one,
+or a fresh dictionary column of a `Union{Nothing,T}` (a fresh column of values
+gets its label in `_partof`, as a nested child does), or nothing when that
+column's categories write as a union.
+"""
+function _nothingcolumnparts(name, v, retained, poolhint, metadata; refpools, kwargs...)
+    if retained !== nothing
+        _checknomissing(retained, v)
+        retained = _withmissingnulls(retained)
+    elseif !(v isa DictEncode)
+        # The values and pool below are no ref-pool column.
+        v, hint = _uninferred(_refpoolvalues, v)::Tuple
+        v = DictEncode(v)
+        poolhint === nothing && (poolhint = hint)
+    end
+    f, d = _constructcolumnparts(
+        name,
+        _uninferred(_nothingasmissing, v)::AbstractVector;
+        retained,
+        poolhint=_missinghint(poolhint),
+        metadata,
+        refpools,
+        kwargs...,
+    )
+    return _nothinglayout(f) ? (_withnothingnulls(f), d) : nothing
+end
+
+# A pool hint for the values of `_nothingasmissing`: its exact prefix keeps
+# its slots, and no category after it is null.
+_missinghint(::Nothing) = nothing
+function _missinghint(hint)
+    values, prefix = _hintvalues(hint), _hintprefix(hint)
+    Nothing <: _eltypeof(values) || return hint
+    kept = _nothingasmissing(values)
+    mapped = [x for (i, x) in enumerate(kept) if i <= prefix || x !== missing]
+    return hint isa _PoolHint ? _PoolHint(mapped, prefix) : mapped
 end
 
 "A dictionary column of `_constructcolumnparts`: its field and data."
@@ -4396,7 +4545,10 @@ function _dictcolumnparts(name, fieldname, part, poolhint, retained, growable, c
         candidateindices = codes
     end
     candidatevaluefield, candidatevaluedata = if retained === nothing
-        f, d = _constructpart(fieldname, pool; context)
+        # A `nothing` still in the pool is a category (see `_nothingcolumnparts`).
+        f, d =
+            Nothing <: _eltypeof(pool) ? _valuespart(fieldname, pool, context) :
+            _constructpart(fieldname, pool; context)
         # A dictionary field's extension label is, to pyarrow, the label of the
         # dictionary type itself, which arrow.uuid's storage rules out: pyarrow
         # 25 refuses such a file, its own output included.

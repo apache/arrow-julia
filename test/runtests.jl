@@ -25,6 +25,7 @@ include("core_tests.jl")
 include("facade_tests.jl")
 include("nestedvalues_tests.jl")
 include("nested_writes_tests.jl")
+include("nothing_writes_tests.jl")
 include("sharedvalues.jl")
 
 # ArrowTypes logical-type lowering, extension metadata, and lifting.

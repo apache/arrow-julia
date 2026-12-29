@@ -1687,6 +1687,8 @@ end
 # data that holds nulls a non-nullable declaration did not admit widens the
 # column, as on every other read path.
 function _vieweltype(f::AC.Field, datas, ctx::_ViewContext)
+    _nullsarenothing(f) &&
+        return _nothingtype(_vieweltype(_withmissingnulls(f), datas, ctx))
     B = _viewbasetype(f, ctx, datas)
     B === Missing && return Missing
     # A union has no validity of its own: its children's types carry nulls.
@@ -1793,6 +1795,10 @@ function _viewcolumn(
     T::Type=_vieweltype(f, datas, ctx);
     source::Bool=true,
 )
+    if _nullsarenothing(f)
+        M = Union{Missing,Base.nonnothingtype(T)}
+        return _nothingcolumn(_viewcolumn(_withmissingnulls(f), datas, ctx, M; source))
+    end
     t = f.type
     t isa AC.NullType && return fill(missing, sum(d -> Int(d.len), datas; init=0))
     if _isstringlayout(t)
@@ -1847,6 +1853,25 @@ _mixedchainviews(first, f::AC.Field, datas, ctx::_ViewContext, T::Type) = Chaine
         k == 1 ? first : _viewbatch(T, f, d, ctx) for (k, d) in enumerate(datas)
     ],
 )
+
+# --- `nothing` columns ------------------------------------------------------------
+
+"""
+A column whose nulls stand for `nothing` (see `_nullsarenothing`), over the
+column `data` that reads them as `missing`.
+"""
+struct _NothingColumn{T,V<:AbstractVector} <: ArrowVector{T}
+    data::V
+end
+_NothingColumn(data::AbstractVector) =
+    _NothingColumn{_nothingtype(eltype(data)),typeof(data)}(data)
+Base.size(v::_NothingColumn) = size(v.data)
+Base.@propagate_inbounds function Base.getindex(v::_NothingColumn{T}, i::Int) where {T}
+    x = v.data[i]
+    return (x === missing ? nothing : x)::T
+end
+# The type of `data` is known at run time; see `_uninferred`.
+_nothingcolumn(data::AbstractVector) = _uninferred(_NothingColumn, data)::AbstractVector
 
 # --- nested rows ----------------------------------------------------------------
 #

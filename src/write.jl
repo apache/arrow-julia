@@ -1428,7 +1428,8 @@ Base.@nospecializeinfer function _inputcolmetadata(@nospecialize(tbl), names)
     for name in names
         pairs = Pair{String,String}[
             String(string(k)) => string(DataAPI.colmetadata(tbl, name, k)) for
-            k in DataAPI.colmetadatakeys(tbl, name) if !startswith(string(k), "ARROW:")
+            k in DataAPI.colmetadatakeys(tbl, name) if
+            !startswith(string(k), "ARROW:") && string(k) != _NULL_KEY
         ]
         isempty(pairs) || (out[name] = pairs)
     end
@@ -1550,6 +1551,7 @@ function _rowslice(@nospecialize(col::AbstractVector), r::UnitRange{Int})
     return _rowview(col, (firstindex(col) - 1) .+ r)
 end
 _rowview(@nospecialize(col::AbstractVector), r) = view(col, r)
+_rowview(col::_NothingColumn, r) = _NothingColumn(_rowview(col.data, r))
 _rowview(col::DictEncode, r) = DictEncode(_rowslice(col.data, r .- (firstindex(col) - 1)))
 # A record batch that is exactly one of a chained column's arrays (one batch it
 # was read from, say) is that array.
@@ -1712,6 +1714,22 @@ function _conformcolumn(
     growth=nothing,
     nullhint::String="",
 )
+    if _nullsarenothing(expected)
+        _checknomissing(expected, col)
+        _, data = _conformcolumn(
+            name,
+            _uninferred(_nothingasmissing, col)::AbstractVector,
+            _missinghint(poolhint),
+            _withmissingnulls(expected),
+            written;
+            stringview,
+            largelists,
+            pool,
+            growth,
+            nullhint,
+        )
+        return expected, data
+    end
     dictmismatch = nothing
     if expected.type isa AC.DictionaryType && written !== nothing
         conformed, dictmismatch =
@@ -2021,6 +2039,11 @@ function _typename(t::AC.ArrowType)
     return String(AC.descriptorname(t))
 end
 
+# A field's metadata other than what its nulls are.
+_usermetadata(f::AC.Field) =
+    f.metadata === nothing ? Pair{String,String}[] :
+    Pair{String,String}[kv for kv in f.metadata if first(kv) != _NULL_KEY]
+
 """
 Why data built for `actual` is not valid under `expected`, or `nothing`. Valid
 data has equal descriptors, child names, and extension types at every level,
@@ -2066,11 +2089,16 @@ function _conformancemismatch(
         !expected.nullable &&
         return "$path holds missing values, but the schema field is not nullable"
     exact && expected.nullable && !actual.nullable && return "$path is not nullable"
+    # A column without nulls conforms whatever the schema's nulls are.
+    nothings = _nullsarenothing(expected)
+    (exact || actual.nullable) &&
+        nothings != _nullsarenothing(actual) &&
+        return "$path holds $(nothings ? "missing" : "nothing") values, but the nulls " *
+               "of the schema field are $(nothings ? "nothing" : "missing")"
     _arrowtypesextension(expected) == _arrowtypesextension(actual) ||
         return "$path has a different extension type than the schema field"
     (top && !exact) ||
-        something(_fieldmetadata(expected), Pair{String,String}[]) ==
-        something(_fieldmetadata(actual), Pair{String,String}[]) ||
+        _usermetadata(expected) == _usermetadata(actual) ||
         return "$path has different field metadata than the schema"
     length(expected.children) == length(actual.children) ||
         return "$path has $(length(actual.children)) children where the schema has " *

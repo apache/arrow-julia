@@ -1779,6 +1779,8 @@ end
 # Rows `rows` of batch column `d` of field `f`, in memory the result owns: a
 # string or binary column copies just those values' bytes.
 function _keptcolumn(f::AC.Field, d::AC.ArrayData, rows, ctx::_ScanContext)
+    _nullsarenothing(f) &&
+        return _nothingcolumn(_keptcolumn(_withmissingnulls(f), d, rows, ctx))
     if _isstringlayout(f.type) && _viewable(f)
         return _rowsof(_vieweltype(f, AC.ArrayData[d], ctx.views), d, rows)
     end
@@ -2080,11 +2082,13 @@ function _scantable(
         if _periodoverride(bc, f)
             columns[i] =
                 _uninferred(_timeperiods, f.type, col, Base.nonmissingtype(bc.type))
+            _nullsarenothing(f) && (columns[i] = _nothingcolumn(columns[i]))
             # A real conversion: the output does not keep the time field.
             push!(precols, Dates.Time[])
         elseif _symboloverride(bc, f)
             # The stored strings, without creating a Symbol per value.
             columns[i] = _uninferred(_applyoverride, bc.type, col, budget)
+            _nullsarenothing(f) && (columns[i] = _nothingcolumn(columns[i]))
             push!(precols, Symbol[])
         else
             push!(precols, col)

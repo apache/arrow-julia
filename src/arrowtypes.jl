@@ -72,6 +72,64 @@ function _arrowtypesextension(f::AC.Field)
     return String(name), String(metadata)
 end
 
+# --- `nothing` as null ------------------------------------------------------------
+#
+# A `Union{Nothing,T}` column writes as a nullable `T` column, so every Arrow
+# reader sees a plain column, and its field's metadata says that its nulls are
+# `nothing`. It is a key of its own, not an extension name, so that `T` keeps
+# its own extension label.
+
+const _NULL_KEY = "JULIA:null"
+const _NULL_NOTHING = "nothing"
+
+# Whether nulls of field `f` have a validity buffer to live in, which the
+# label needs: a union or Null column (or a dictionary of them) has none of its
+# own. A run-end column's nulls, and so its label, are its values'.
+function _nothinglayout(f::AC.Field)
+    t = f.type
+    t isa AC.RunEndEncodedType && return _nothinglayout(last(f.children))
+    t isa AC.DictionaryType && (t = t.valuetype)
+    return !(t isa Union{AC.UnionType,AC.RunEndEncodedType,AC.NullType})
+end
+
+"Whether the nulls of field `f` are Julia's `nothing`."
+function _nullsarenothing(f::AC.Field)
+    f.type isa AC.RunEndEncodedType &&
+        return length(f.children) == 2 && _nullsarenothing(f.children[2])
+    return f.metadata !== nothing &&
+           f.nullable &&
+           _nothinglayout(f) &&
+           _fieldmetavalue(f, _NULL_KEY) == _NULL_NOTHING
+end
+
+# Field `f` without the label: its nulls read as `missing`.
+_withmissingnulls(f::AC.Field) = _relabelnulls(f, Pair{String,String}[])
+# Field `f` with the label: its nulls are `nothing`.
+_withnothingnulls(f::AC.Field) = _relabelnulls(f, [_NULL_KEY => _NULL_NOTHING])
+
+function _relabelnulls(f::AC.Field, label)
+    children = f.children
+    pairs = Pair{String,String}[]
+    f.metadata === nothing ||
+        append!(pairs, kv for kv in f.metadata if first(kv) != _NULL_KEY)
+    if f.type isa AC.RunEndEncodedType
+        children = AC.Field[children[1], _relabelnulls(children[2], label)]
+    else
+        append!(pairs, label)
+    end
+    return AC.Field(
+        f.name,
+        f.type;
+        f.nullable,
+        metadata=(isempty(pairs) ? nothing : pairs),
+        children,
+    )
+end
+
+# Element type `T` of a column of missing values, with `nothing` for them.
+_nothingtype(::Type{Any}) = Any
+_nothingtype(T::Type) = Union{Nothing,Base.nonmissingtype(T)}
+
 # ---------------------------------------------------------------------------
 # Mappings the facade owns, consulted before ArrowTypes.jl's hooks: canonical
 # Arrow extension types, and Julia types ArrowTypes.jl gives no Arrow
@@ -1049,7 +1107,8 @@ function _arrowtypeslogicaleltype(ctx::_ArrowTypesContext, f::AC.Field)
         storage === nothing && (storage = _arrowtypesstoragebasetype(ctx, f))
         nullable =
             target === nothing ? f.nullable : _arrowtypeslogicalnullable(ctx, f, target)
-        _withmissingtype(target === nothing ? storage : target, nullable)
+        T = _withmissingtype(target === nothing ? storage : target, nullable)
+        _nullsarenothing(f) ? _nothingtype(T) : T
     end
 end
 
@@ -1059,6 +1118,8 @@ function _arrowtypespubliceltype(ctx::_ArrowTypesContext, f::AC.Field)
     cached = get(ctx.publictypes, f, nothing)
     cached === nothing || return cached
     return _memoized!(ctx.publictypes, f, ctx.budget, "ArrowTypes public-type cache") do
+        _nullsarenothing(f) &&
+            return _nothingtype(_arrowtypespubliceltype(ctx, _withmissingnulls(f)))
         _, target, storage = _arrowtypestarget(ctx, f)
         if target !== nothing
             nullable =
@@ -1197,6 +1258,8 @@ function _arrowtypesnestedvalue(
     extension_shape::Bool,
     rawdomain::Bool=false,
 )
+    # The rows' public parts hold `nothing` already, the raw ones a null.
+    (x === missing || x === nothing) && _nullsarenothing(f) && return nothing
     # Indexing instead of destructuring: per-value callers must not box
     # iteration-state tuples beside every row.
     target = _arrowtypestarget(ctx, f)[2]

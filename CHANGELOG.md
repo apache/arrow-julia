@@ -19,6 +19,16 @@
 
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A `Union{Nothing,T}` column writes as a nullable `T` column, where it wrote a dense
+  union, so pyarrow, pandas, Polars, and DuckDB read it as a plain column. The field's
+  metadata (`JULIA:null`) says that its nulls are `nothing`, and it still reads back as
+  `Union{Nothing,T}`; Arrow.jl 3.0 and older read `missing` instead. Files with the old
+  layout read as before. A stream started by Arrow.jl 3.0 keeps its union when appended to.
+
 ## 3.0.0 - Unreleased
 
 Arrow.jl 3.0 is a new implementation of the reader, the writer, and the C data

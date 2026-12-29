@@ -93,6 +93,7 @@ same type unless the table says otherwise.
 | `NamedTuple` | Struct | `NamedTuple` |
 | `AbstractDict{K,V}`, `AbstractVector{<:Pair}` | Map | `MapValue{K,V}` |
 | `Union{Missing,T}` | the type of `T`, nullable | `Union{Missing,T}` |
+| `Union{Nothing,T}` | the type of `T`, nullable, labelled | `Union{Nothing,T}` |
 | `Union{T1,T2,...}` | dense Union, or one type that every member writes | a `Union` of the members' types as read |
 | `VersionNumber`, `Nothing` | Utf8, Null; labelled | the same type |
 | `Missing` only | Null | `Missing` |
@@ -101,6 +102,12 @@ same type unless the table says otherwise.
 `JuliaLang.Symbol`, so Arrow.jl reads the Julia type back; other readers see the
 storage type. SentinelArrays' `ChainedVector` and CSV.jl's columns write without being
 collected first.
+
+The label of a `Union{Nothing,T}` column is a metadata key of its own, `JULIA:null` with
+the value `nothing`. Arrow.jl reads the column's nulls as `nothing`; other readers, and
+Arrow.jl before 3.1, see an ordinary nullable column. A column that can hold `nothing`
+and `missing`, or `nothing` beside values that write as a Union, writes a dense Union
+instead, which keeps the two apart.
 
 A column whose element type is abstract (`Any`, `Real`, a `NamedTuple` with open field
 types) is written as the types its values have: one type writes as that type, and up to
