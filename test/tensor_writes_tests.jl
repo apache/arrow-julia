@@ -1,0 +1,119 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Writing columns of same-size arrays as `arrow.fixed_shape_tensor`.
+
+using Test, Arrow, Tables, Dates, UUIDs, PooledArrays
+
+@testset "tensor writes" begin
+    AC = Arrow.AC
+    bytesof(t; kw...) = take!(Arrow.write(IOBuffer(), t; kw...))
+    fieldof(bytes) = only(getfield(Arrow.Table(bytes), :schema).fields)
+    A = [1 2 3; 4 5 6]
+
+    @testset "$(eltype(v)) columns" for v in [
+        [A, 2A],
+        [Float32.(A), Float32.(A)],
+        [reshape(1:24, 2, 3, 4), reshape(24:-1:1, 2, 3, 4)],
+        [fill(1), fill(2)],
+        [missing, A, missing, 2A],
+        [[1 missing; 3 4], [1 2; 3 missing]],
+        [[1 missing; 3 4], missing],
+        [["a" "a string of over 12 bytes"], missing],
+        [[Date(2020) Date(2021)], missing],
+        [trues(2, 2), falses(2, 2)],
+        [UInt8[1 2; 3 4], missing],
+        Any[A, missing],
+        [Any[1 2], missing],
+        AbstractMatrix{Float64}[[1.0 2.0], [1.0, 2.0]'],
+        [view(A, :, 2:3), view(A, :, 1:2)],
+        Any[A, view(2A, :, :), missing],
+        AbstractMatrix[A, 2A],
+        [zeros(0, 3), zeros(0, 3)],
+    ]
+        bytes = bytesof((; x=v))
+        t = Arrow.Table(bytes)
+        @test isequal(collect(t.x), v)
+        @test all(x -> ismissing(x) || x isa Array, t.x)
+        # A rewrite keeps the bytes; copies write the same field.
+        @test bytesof(t) == bytes
+        @test isequal(collect(Arrow.Table(bytesof(copy(t))).x), v)
+        # One row per batch: a batch of missing rows still knows the size.
+        @test isequal(collect(Arrow.Table(bytesof((; x=v); batchsize=1)).x), v)
+    end
+
+    @testset "the field is the canonical extension, in row-major order" begin
+        bytes = bytesof((; x=[A, missing]))
+        f = fieldof(bytes)
+        @test f.type == AC.FixedSizeListType(6) && f.nullable
+        @test collect(f.metadata) == [
+            "ARROW:extension:name" => "arrow.fixed_shape_tensor",
+            "ARROW:extension:metadata" => "{\"shape\":[2,3]}",
+        ]
+        @test f.children[1].name == "item" && !f.children[1].nullable
+        _, d = Arrow._constructcolumn(:x, [A])
+        @test AC.materialize(f.children[1], d.children[1]) == 1:6
+    end
+
+    @testset "columns without an array declare the size zero" begin
+        t = Arrow.Table(bytesof((e=Matrix{Int}[],)))
+        @test eltype(t.e) == Matrix{Int} && isempty(t.e)
+        t = Arrow.Table(bytesof((; m=Union{Missing,Matrix{Int}}[missing])))
+        @test eltype(t.m) == Union{Missing,Matrix{Int}} && ismissing(only(t.m))
+    end
+
+    @testset "nested arrays" begin
+        for v in ([[A, 2A], [3A]], [(a=1, m=A), missing, (a=2, m=2A)])
+            @test isequal(collect(Arrow.Table(bytesof((; x=v))).x), v)
+        end
+    end
+
+    @testset "arrays are not dictionary-encoded" begin
+        for (x, kw) in [
+            (PooledArray([A, 2A, A]), (;)),
+            ([A, 2A, A], (; dictencode=true)),
+            (Any[A, 2A, A], (; dictencode=:x)),
+        ]
+            bytes = bytesof((; x); kw...)
+            @test fieldof(bytes).type isa AC.FixedSizeListType
+            @test Arrow.Table(bytes).x == [A, 2A, A]
+        end
+        @test_throws "column x holds arrays" bytesof((; x=Arrow.DictEncode([A])))
+    end
+
+    @testset "later tables have the first one's size" begin
+        io = IOBuffer()
+        Arrow.Writer(io) do w
+            Arrow.write(w, (; x=[A]))
+            Arrow.write(w, (; x=[missing]))
+            Arrow.write(w, (; x=[2A, missing]))
+            @test_throws "x holds arrays of size (3, 2), but the schema has arrays of size (2, 3)" Arrow.write(
+                w,
+                (; x=[collect(A')]),
+            )
+        end
+        @test isequal(collect(Arrow.Table(take!(io)).x), [A, missing, 2A, missing])
+    end
+
+    @testset "errors name the column" begin
+        @test_throws "column x holds arrays of different sizes ((2, 3), then (3, 2) at position 3)" bytesof((;
+            x=[A, missing, collect(A')],
+        ))
+        for v in ([[:a :b]], [[1im 2im]], [[UUID(1) UUID(2)]], [Real[1 2.5]])
+            @test_throws "column x holds $(eltype(v)) values" bytesof((; x=v))
+        end
+    end
+end

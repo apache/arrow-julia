@@ -88,6 +88,7 @@ same type unless the table says otherwise.
 | `DataDecimals.Decimal{P,S}` | Decimal128(P, S), or Decimal256 when P > 38 | `Decimal{P,S}`, stored in `Int128` or `Int256` |
 | `PooledArray`, `CategoricalArray` | Dictionary of the pool's values; ordered if the array is | an `Arrow.DictEncoded` column |
 | `AbstractVector{T}` | List | `ListValue{T}` |
+| `AbstractArray{T,N}`, `N` other than 1, all one size | `arrow.fixed_shape_tensor` | `Array{T,N}` |
 | `NTuple{N,T}` | FixedSizeList(N) | `NTuple{N,T}` |
 | other `Tuple`s | Struct with fields `1`, `2`, ..., labelled | the same type |
 | `NamedTuple` | Struct | `NamedTuple` |
@@ -112,7 +113,7 @@ Utf8 column, and two structs whose ArrowTypes.jl mappings give an `Int32` with n
 that have the same fields are the exception: they write a dense Union. A column of
 `Timestamp`s, `ZonedTimestamp`s, or `Decimal`s that mixes units, zones, or precisions is
 an error, since one Arrow column has one of each (`Durations.astimezone` gives a column
-one zone). A type with no Arrow type, such as `BigInt`, an `@enum`, or a `Matrix`, is an
+one zone). A type with no Arrow type, such as `BigInt` or an `@enum`, is an
 error that names the column; map it with [Custom types](@ref), or convert it first.
 
 ## Timestamps
@@ -205,6 +206,25 @@ nested.attrs
 Each level of a typed row nests one more type, and Julia compiles deep ones slowly. A
 column nested more than 8 levels deep therefore reads with untyped rows: lists as
 `Vector{Any}` and structs as `name => value` pairs.
+
+## Matrices and other arrays
+
+A column of matrices, or of arrays of any other dimension than 1, writes as the
+canonical `arrow.fixed_shape_tensor` extension, which pyarrow reads as a tensor column.
+Every array in the column must have the same size, and the elements must have a type that
+writes without a label or nesting: numbers, `Bool`, strings, dates, and times. Anything
+else is an error that names the column. The format stores the elements in row-major
+order, so each array is copied when it is written and when it is read.
+
+```@example types
+io = IOBuffer()
+Arrow.write(io, (image=[[1 2 3; 4 5 6], [7 8 9; 10 11 12]],))
+Arrow.Table(take!(io)).image[2]
+```
+
+A column without an array (no rows, or only missing ones) declares arrays of size zero,
+so later tables of an `Arrow.Writer` cannot add larger ones to it. For arrays of
+different sizes, write `vec.(column)`, a list column, and the sizes in another column.
 
 ## Dictionary columns
 

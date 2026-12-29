@@ -19,6 +19,14 @@
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A column of matrices, or of arrays of any other dimension than 1, that all have one
+  size writes as `arrow.fixed_shape_tensor` and reads back as `Array{T,N}`s; it was an
+  error.
+
 ## 3.0.0 - Unreleased
 
 Arrow.jl 3.0 is a new implementation of the reader, the writer, and the C data

@@ -337,9 +337,16 @@ _errname(context, name) =
     context === nothing || isempty(context.column) || context.column == name ? name :
     "$(context.column) (child $name)"
 
-"The layout `T` writes as (`:list`, `:fixedlist`, `:struct`, `:map`), or nothing."
+"The layout `T` writes as (`:list`, `:fixedlist`, `:tensor`, `:struct`, `:map`), or nothing."
 function _nestedkind(context, T::Type)
     Base.@nospecialize T
+    if T <: AbstractArray && !(T <: AbstractVector)
+        plain(M) =
+            _writerstoragetype!(context, M) === M &&
+            _writerextension!(context, M) === nothing
+        return _arraytraits(T) !== nothing && all(plain, Base.uniontypes(T)) ? :tensor :
+               nothing
+    end
     T isa DataType && T <: Union{AbstractVector,AbstractDict,Tuple,NamedTuple} ||
         return nothing
     T <: AbstractVector{UInt8} && return nothing
@@ -359,6 +366,16 @@ function _nestedkind(context, T::Type)
     return E !== Union{} && E <: Pair ? :map : :list
 end
 
+"The element type and dimensions of array type `T` (each `Union` member's), or nothing."
+function _arraytraits(T::Type)
+    T isa Union || return _typetraits(T)
+    traits = map(_typetraits, Base.uniontypes(T))
+    return allequal(traits) ? first(traits) : nothing
+end
+_typetraits(::Type{<:AbstractArray{E,N}}) where {E,N} =
+    @isdefined(E) && @isdefined(N) ? (E, N) : nothing
+_typetraits(::Type) = nothing
+
 """
 `v` as a plain nested column, or nothing when it is not one. Nothing too for
 a struct or fixed-size list with missing rows whose non-nullable children
@@ -374,6 +391,8 @@ _nestedbuild(::Val{:list}, name, @nospecialize(v), context) = _listpart(name, v,
 _nestedbuild(::Val{:map}, name, @nospecialize(v), context) = _mappart(name, v, context)
 _nestedbuild(::Val{:struct}, name, @nospecialize(v), context) =
     _structpart(name, v, context)
+_nestedbuild(::Val{:tensor}, name, @nospecialize(v), context) =
+    _uninferred(_tensorpart, name, v, context)
 _nestedbuild(::Val{:fixedlist}, name, @nospecialize(v), context) =
     _fixedlistpart(name, v, context)
 
@@ -906,6 +925,124 @@ function _fixedlistpart(spec, v::AbstractVector, context, N::Int=0)
         nullcount=nc,
     )
     return _nestedfield(spec, t, v, AC.Field[cf]), d
+end
+
+"""
+A column of arrays of one size, written as `arrow.fixed_shape_tensor`: a
+fixed-size list of each array's elements in row-major order.
+"""
+function _tensorpart(name::String, v::AbstractVector, context)
+    column = _errname(context, name)
+    c = _tensorcolumn(v, column)
+    shape = c.shape
+    width = prod(Int128, shape; init=Int128(1))
+    width <= typemax(Int32) || throw(
+        ArgumentError(
+            "column $column holds arrays of $width elements; an Arrow fixed-size " *
+            "list holds at most $(typemax(Int32))",
+        ),
+    )
+    w = Int(width)
+    present = Bool[x !== missing for x in v]
+    nc = count(!, present)
+    E = c.elements
+    F = nc == 0 ? E : Union{Missing,E}
+    flat = _uninferred(_tensorvalues, F, c.data, shape, w)::AbstractVector
+    cf, cd = if F === E
+        _constructpart("item", flat; context)
+    else
+        # Slots under missing rows need no null of their own.
+        item, _ = _constructpart("item", E[]; context)
+        _hiddenchild(item, flat, nc * w, context)
+    end
+    t = AC.FixedSizeListType(w)
+    f = AC.Field(
+        name,
+        t;
+        nullable=Missing <: _eltypeof(v),
+        metadata=[
+            _EXTENSION_NAME_KEY => _TENSOR_EXTENSION,
+            _EXTENSION_METADATA_KEY => "{\"shape\":[$(_uninferred(join, shape, ',')::String)]}",
+        ],
+        children=AC.Field[cf],
+    )
+    _tensorshape(f) === nothing && throw(
+        ArgumentError(
+            "column $column holds $(Base.nonmissingtype(_eltypeof(v))) values, but the elements of an Arrow tensor must " *
+            "be numbers, strings, dates, or other values that write without a label or " *
+            "nesting; vec(x) makes a list of an array",
+        ),
+    )
+    d = AC.ArrayData(
+        t,
+        length(v),
+        [nc == 0 ? AC.BufferSlice() : AC._bitmapbuffer(present)];
+        children=AC.ArrayData[cd],
+        nullcount=nc,
+    )
+    return f, d
+end
+
+"""
+A column of arrays with the one size and element type they have, which all of
+its record batches write: a batch of missing rows only cannot tell them.
+"""
+struct _TensorColumn{T,N,V<:AbstractVector{T}} <: AbstractVector{T}
+    data::V
+    shape::NTuple{N,Int}
+    elements::Type
+end
+Base.size(c::_TensorColumn) = size(c.data)
+Base.@propagate_inbounds Base.getindex(c::_TensorColumn, i::Int) =
+    c.data[firstindex(c.data) + i - 1]
+
+_tensorcolumn(c::_TensorColumn, column) = c
+function _tensorcolumn(v::AbstractVector, column)
+    E, N = _arraytraits(Base.nonmissingtype(_eltypeof(v)))
+    shape = nothing
+    for (i, x) in enumerate(v)
+        x === missing && continue
+        shape === nothing && (shape = size(x))
+        size(x) == shape || throw(
+            ArgumentError(
+                "column $column holds arrays of different sizes ($shape, then $(size(x)) " *
+                "at position $i); an Arrow tensor column has one size for all its rows",
+            ),
+        )
+    end
+    # Elements of an abstract type write as the types they have, as a column's do.
+    if !_arrowtypesconcreteorunion(E)
+        O = _observedtype(collect(Iterators.flatten(skipmissing(v))), column)
+        O === Union{} || (E = O)
+    end
+    # Without an array, the size is zero.
+    return _TensorColumn(v, something(shape, ntuple(_ -> 0, N)), E)
+end
+
+# The elements of each array of `v` in row-major order, back to back; those of a
+# missing row are missing.
+function _tensorvalues(
+    ::Type{T},
+    v::AbstractVector,
+    shape::NTuple{N,Int},
+    w::Int,
+) where {T,N}
+    out = Vector{T}(undef, Base.checked_mul(length(v), w))
+    w == 0 && return out
+    for (i, x) in enumerate(v)
+        slots = ((i - 1) * w + 1):(i * w)
+        if x === missing
+            out[slots] .= missing
+            continue
+        end
+        Base.has_offset_axes(x) && (x = copyto!(similar(Array{eltype(x)}, shape), x))
+        permutedims!(
+            reshape(view(out, slots), reverse(shape)),
+            x,
+            ntuple(k -> N + 1 - k, N),
+        )
+    end
+    return out
 end
 
 _maptypes(::Type{T}) where {T<:AbstractDict} = (keytype(T), valtype(T))
@@ -4146,19 +4283,23 @@ _hasrefpool(x::AbstractVector) =
     Base.nonmissingtype(_eltypeof(x)) !== Union{}
 _hasrefpool(::Any) = false
 
-# Whether a column holds UUIDs (an abstract one, only UUIDs and missing
-# values), which a pooled column or `dictencode` writes unencoded: pyarrow
-# cannot read a dictionary of arrow.uuid values.
-function _uuidvalues(x::AbstractVector)
+# Whether a column holds values a dictionary cannot (UUIDs or same-size arrays;
+# an abstract column, only such values and missing), which a pooled column or
+# `dictencode` writes unencoded: pyarrow cannot read a dictionary of extension
+# values such as arrow.uuid and arrow.fixed_shape_tensor.
+function _undictable(x::AbstractVector)
     T = Base.nonmissingtype(_eltypeof(x))
-    T === UUIDs.UUID && return true
+    _undictabletype(T) && return true
     isconcretetype(T) && return false
     # The scan compiles for the column's own type (see `_uninferred`).
-    return _uninferred(_onlyuuids, x)::Bool
+    return _uninferred(_onlyundictable, x)::Bool
 end
-_uuidvalues(::Any) = false
-_onlyuuids(x) =
-    all(y -> y === missing || y isa UUIDs.UUID, x) && any(y -> y isa UUIDs.UUID, x)
+_undictable(::Any) = false
+_undictabletype(::Type{Union{}}) = false
+_undictabletype(T::Type) =
+    T === UUIDs.UUID || T <: AbstractArray && _nestedkind(_WriterContext(), T) === :tensor
+_onlyundictable(x) =
+    all(y -> y === missing || _undictabletype(typeof(y)), x) && !all(ismissing, x)
 
 """
 The values and category pool of a ref-pool column. Pool values that are
@@ -4258,7 +4399,7 @@ function _constructcolumnparts(
     dictintent =
         (retained !== nothing && retained.type isa AC.DictionaryType) ||
         v isa DictEncode ||
-        (refpools && retained === nothing && _hasrefpool(v) && !_uuidvalues(v))
+        (refpools && retained === nothing && _hasrefpool(v) && !_undictable(v))
     # A dictionary's pool outlives its batch, so it never takes reused buffers.
     context =
         _WriterContext(fieldname; stringview, largelists, pool=dictintent ? nothing : pool)
@@ -4400,10 +4541,12 @@ function _dictcolumnparts(name, fieldname, part, poolhint, retained, growable, c
         # A dictionary field's extension label is, to pyarrow, the label of the
         # dictionary type itself, which arrow.uuid's storage rules out: pyarrow
         # 25 refuses such a file, its own output included.
-        _fieldmetavalue(f, _EXTENSION_NAME_KEY) == _UUID_EXTENSION && throw(
+        label = _fieldmetavalue(f, _EXTENSION_NAME_KEY)
+        label in (_UUID_EXTENSION, _TENSOR_EXTENSION) && throw(
             ArgumentError(
-                "column $name holds UUIDs, which Arrow.jl does not dictionary-encode: " *
-                "pyarrow cannot read a dictionary of arrow.uuid values. Write the " *
+                "column $name holds $(label == _UUID_EXTENSION ? "UUIDs" : "arrays"), " *
+                "which Arrow.jl does not dictionary-encode: " *
+                "pyarrow cannot read a dictionary of $label values. Write the " *
                 "column without Arrow.DictEncode",
             ),
         )

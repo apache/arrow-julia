@@ -137,6 +137,7 @@ from Arrow, as plain values, for readers that refuse dictionaries such as DuckDB
 one `dictencode` names, is written unencoded, because pyarrow cannot read a dictionary of
 `arrow.uuid` values; an `Arrow.DictEncode` of `UUID`s is an error that names the column.
 A dictionary of `UUID`s read from Arrow keeps its encoding unless `dictencode=false`.
+The same goes for a column of matrices or other arrays ([Matrices and other arrays](@ref)).
 
 ```@example writing
 using PooledArrays

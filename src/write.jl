@@ -72,7 +72,8 @@ Keywords:
   values (DuckDB's `read_arrow` refuses dictionaries); `Arrow.DictEncode`
   columns stay encoded. A pooled column of UUIDs, or one `dictencode` names,
   is written unencoded, since pyarrow cannot read a dictionary of
-  `arrow.uuid` values; an `Arrow.DictEncode` of UUIDs is an error, and a
+  `arrow.uuid` values; an `Arrow.DictEncode` of UUIDs is an error (matrices
+  and other arrays likewise), and a
   dictionary of UUIDs read from Arrow keeps its encoding unless
   `dictencode=false`.
 - `dictdeltas`: write the categories a dictionary gains in later partitions
@@ -629,7 +630,7 @@ Base.@nospecializeinfer function _writepartition!(
         encoded[j] &&
             !(col isa DictEncode) &&
             !_uninferred(_hasrefpool, col)::Bool &&
-            !_uuidvalues(col) &&
+            !_undictable(col) &&
             (col = DictEncode(col))
         # Inference from values sees the whole partition, not one batch.
         columns[j] = _uninferred(_narrowcolumn, String(names[j]), col)
@@ -963,7 +964,10 @@ function _narrowcolumn(name::String, @nospecialize(col::AbstractVector))
         col,
         _WriterContext(name),
     )::Union{Nothing,AbstractVector}
-    return narrowed === nothing ? col : narrowed
+    narrowed === nothing || (col = narrowed)
+    _nestedkind(_WriterContext(name), Base.nonmissingtype(_eltypeof(col))) === :tensor &&
+        return _uninferred(_tensorcolumn, col, name)
+    return col
 end
 
 """
@@ -1551,6 +1555,11 @@ function _rowslice(@nospecialize(col::AbstractVector), r::UnitRange{Int})
 end
 _rowview(@nospecialize(col::AbstractVector), r) = view(col, r)
 _rowview(col::DictEncode, r) = DictEncode(_rowslice(col.data, r .- (firstindex(col) - 1)))
+_rowview(col::_TensorColumn, r) = _TensorColumn(
+    _rowview(col.data, (firstindex(col.data) - 1) .+ r),
+    col.shape,
+    col.elements,
+)
 # A record batch that is exactly one of a chained column's arrays (one batch it
 # was read from, say) is that array.
 function _rowview(@nospecialize(col::ChainedVector), r)
@@ -2036,6 +2045,11 @@ function _conformancemismatch(
     exact::Bool=false,
 )
     expected.name == actual.name || return "$path is named $(repr(actual.name))"
+    shapes = _tensorshape(expected), _tensorshape(actual)
+    all(!isnothing, shapes) &&
+        first(shapes[1]) != first(shapes[2]) &&
+        return "$path holds arrays of size $(first(shapes[2])), but the schema has " *
+               "arrays of size $(first(shapes[1]))"
     if !AC.typeequal(expected.type, actual.type)
         actual.type isa AC.NullType &&
             !_holdsnull(actual) &&
