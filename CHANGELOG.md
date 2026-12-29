@@ -27,6 +27,13 @@
   size writes as `arrow.fixed_shape_tensor` and reads back as `Array{T,N}`s; it was an
   error.
 
+### Fixed
+
+- `arrow.fixed_shape_tensor` columns with elements of Arrow type Null read, and a rewrite
+  of a tensor table whose batch holds only missing rows writes; both were errors.
+- `dictencode` no longer drops the metadata of a column of `UUID`s read from Arrow, which
+  it leaves unencoded.
+
 ## 3.0.0 - Unreleased
 
 Arrow.jl 3.0 is a new implementation of the reader, the writer, and the C data

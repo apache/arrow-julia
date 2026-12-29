@@ -211,9 +211,11 @@ column nested more than 8 levels deep therefore reads with untyped rows: lists a
 
 A column of matrices, or of arrays of any other dimension than 1, writes as the
 canonical `arrow.fixed_shape_tensor` extension, which pyarrow reads as a tensor column.
-Every array in the column must have the same size, and the elements must have a type that
-writes without a label or nesting: numbers, `Bool`, strings, dates, and times. Anything
-else is an error that names the column. The format stores the elements in row-major
+Every array in the column must have the same size and element type, and the elements must
+have a type that writes without a label or nesting: numbers, `Bool`, strings, dates, and
+times, say. Anything else is an error that names the column. An array type with a mapping
+of its own ([Custom types](@ref)) writes as that. The elements read as they do in a column
+of their own (strings as `DataString`s). The format stores the elements in row-major
 order, so each array is copied when it is written and when it is read.
 
 ```@example types
@@ -222,8 +224,10 @@ Arrow.write(io, (image=[[1 2 3; 4 5 6], [7 8 9; 10 11 12]],))
 Arrow.Table(take!(io)).image[2]
 ```
 
-A column without an array (no rows, or only missing ones) declares arrays of size zero,
-so later tables of an `Arrow.Writer` cannot add larger ones to it. For arrays of
+A column without an array (no rows, or only missing ones) declares arrays with every
+dimension zero, so later tables of an `Arrow.Writer` cannot add larger ones to it. Arrays
+inside lists, structs, and other nested values take their size from the first record batch,
+which must hold one of them. For arrays of
 different sizes, write `vec.(column)`, a list column, and the sizes in another column.
 
 ## Dictionary columns

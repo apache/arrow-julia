@@ -340,12 +340,13 @@ _errname(context, name) =
 "The layout `T` writes as (`:list`, `:fixedlist`, `:tensor`, `:struct`, `:map`), or nothing."
 function _nestedkind(context, T::Type)
     Base.@nospecialize T
-    if T <: AbstractArray && !(T <: AbstractVector)
+    if _isarraytype(T)
         plain(M) =
+            _typetraits(M) !== nothing &&
             _writerstoragetype!(context, M) === M &&
-            _writerextension!(context, M) === nothing
-        return _arraytraits(T) !== nothing && all(plain, Base.uniontypes(T)) ? :tensor :
-               nothing
+            _writerextension!(context, M) === nothing &&
+            _writerkind!(context, M) isa ArrowTypes.ListKind
+        return all(plain, Base.uniontypes(T)) ? :tensor : nothing
     end
     T isa DataType && T <: Union{AbstractVector,AbstractDict,Tuple,NamedTuple} ||
         return nothing
@@ -366,12 +367,11 @@ function _nestedkind(context, T::Type)
     return E !== Union{} && E <: Pair ? :map : :list
 end
 
-"The element type and dimensions of array type `T` (each `Union` member's), or nothing."
-function _arraytraits(T::Type)
-    T isa Union || return _typetraits(T)
-    traits = map(_typetraits, Base.uniontypes(T))
-    return allequal(traits) ? first(traits) : nothing
-end
+# Whether `T` is a type of arrays that are not vectors, or a `Union` of such.
+_isarraytype(T::Type) =
+    T !== Union{} && T <: AbstractArray && typeintersect(T, AbstractVector) === Union{}
+
+# The element type and dimensions of array type `T`, or nothing.
 _typetraits(::Type{<:AbstractArray{E,N}}) where {E,N} =
     @isdefined(E) && @isdefined(N) ? (E, N) : nothing
 _typetraits(::Type) = nothing
@@ -384,8 +384,17 @@ cannot hide placeholder slots (see `_hidevalidity`).
 function _nestedpart(name::String, @nospecialize(v::AbstractVector), context)
     kind = _nestedkind(context, Base.nonmissingtype(_eltypeof(v)))
     kind === nothing && return nothing
+    # Arrays of an abstract type can have mappings of their own.
+    kind === :tensor && _uninferred(_hasmappedarray, v, context)::Bool && return nothing
     # Dispatching on the kind compiles only the matching builder for `v`'s type.
     return _nestedbuild(Val(kind), name, v, context)
+end
+# Whether column `v`, of plain arrays by its element type, holds an array that a
+# mapping of its runtime type writes as something else.
+function _hasmappedarray(v::AbstractVector, context)
+    all(isconcretetype, Base.uniontypes(_eltypeof(v))) && return false
+    plain(x) = x === missing || _nestedkind(context, typeof(x)) === :tensor
+    return !all(plain, v)
 end
 _nestedbuild(::Val{:list}, name, @nospecialize(v), context) = _listpart(name, v, context)
 _nestedbuild(::Val{:map}, name, @nospecialize(v), context) = _mappart(name, v, context)
@@ -892,7 +901,13 @@ retained one's rows may be `Array`s of its tensor shape.
 """
 function _fixedlistpart(spec, v::AbstractVector, context, N::Int=0)
     shape = spec isa AC.Field ? _tensorshape(spec) : nothing
-    shape === nothing || (v = _tensorstorage(v, shape, _specname(spec)))
+    if shape !== nothing
+        if all(ismissing, v)
+            _checknulls(spec, length(v))
+            return _constructhiddenpart(spec, length(v), context)
+        end
+        v = _tensorstorage(v, shape, _specname(spec))
+    end
     R = Base.nonmissingtype(_eltypeof(v))
     t =
         spec isa AC.Field ? spec.type::AC.FixedSizeListType :
@@ -946,13 +961,23 @@ function _tensorpart(name::String, v::AbstractVector, context)
     present = Bool[x !== missing for x in v]
     nc = count(!, present)
     E = c.elements
+    # Checked before the values build: a matrix can hold matrices, itself even.
+    item =
+        _nestedkind(context, Base.nonmissingtype(E)) === nothing ?
+        first(_constructpart("item", E[]; context)) : nothing
+    item !== nothing && _tensorelement(item) || throw(
+        ArgumentError(
+            "column $column holds $(Base.nonmissingtype(_eltypeof(v))) values, but the " *
+            "elements of an Arrow tensor must be numbers, strings, dates, or other " *
+            "values that write without a label or nesting; vec(x) makes a list of an array",
+        ),
+    )
     F = nc == 0 ? E : Union{Missing,E}
     flat = _uninferred(_tensorvalues, F, c.data, shape, w)::AbstractVector
     cf, cd = if F === E
         _constructpart("item", flat; context)
     else
         # Slots under missing rows need no null of their own.
-        item, _ = _constructpart("item", E[]; context)
         _hiddenchild(item, flat, nc * w, context)
     end
     t = AC.FixedSizeListType(w)
@@ -965,13 +990,6 @@ function _tensorpart(name::String, v::AbstractVector, context)
             _EXTENSION_METADATA_KEY => "{\"shape\":[$(_uninferred(join, shape, ',')::String)]}",
         ],
         children=AC.Field[cf],
-    )
-    _tensorshape(f) === nothing && throw(
-        ArgumentError(
-            "column $column holds $(Base.nonmissingtype(_eltypeof(v))) values, but the elements of an Arrow tensor must " *
-            "be numbers, strings, dates, or other values that write without a label or " *
-            "nesting; vec(x) makes a list of an array",
-        ),
     )
     d = AC.ArrayData(
         t,
@@ -998,7 +1016,15 @@ Base.@propagate_inbounds Base.getindex(c::_TensorColumn, i::Int) =
 
 _tensorcolumn(c::_TensorColumn, column) = c
 function _tensorcolumn(v::AbstractVector, column)
-    E, N = _arraytraits(Base.nonmissingtype(_eltypeof(v)))
+    types = Base.uniontypes(Base.nonmissingtype(_eltypeof(v)))
+    allequal(_typetraits(T) for T in types) || throw(
+        ArgumentError(
+            "column $column holds arrays of different element types or numbers of " *
+            "dimensions ($(join(types, ", "))); an Arrow tensor column has one of each, " *
+            "so convert them to one array type",
+        ),
+    )
+    E, N = _typetraits(first(types))
     shape = nothing
     for (i, x) in enumerate(v)
         x === missing && continue
@@ -1012,7 +1038,7 @@ function _tensorcolumn(v::AbstractVector, column)
     end
     # Elements of an abstract type write as the types they have, as a column's do.
     if !_arrowtypesconcreteorunion(E)
-        O = _observedtype(collect(Iterators.flatten(skipmissing(v))), column)
+        O = _observedtype(Iterators.flatten(skipmissing(v)), column)
         O === Union{} || (E = O)
     end
     # Without an array, the size is zero.
@@ -1415,7 +1441,7 @@ _singletypefamily(T) =
     T <: Union{Durations.Timestamp,Durations.ZonedTimestamp,DataDecimals.Decimal}
 
 "The Union of the runtime types of column `name`'s values, `Missing` included."
-function _observedtype(v::AbstractVector, name="")
+function _observedtype(v, name="")
     types = Type[]
     seen = Base.IdSet{Type}()
     hasmissing = false
@@ -2838,7 +2864,8 @@ function _narrowabstractcolumn(name::String, v::AbstractVector, context::_Writer
     _writerextension!(context, logical) === nothing || return nothing
     # Abstract row types of a plain nested layout (NTuples of nullable values,
     # `AbstractVector{Int}`) write as that layout without runtime narrowing.
-    _nestedkind(context, logical) === nothing || return nothing
+    kind = _nestedkind(context, logical)
+    kind === nothing || kind === :tensor || return nothing
 
     observed = Type[]
     seen = Base.IdSet{Type}()
@@ -2858,6 +2885,7 @@ function _narrowabstractcolumn(name::String, v::AbstractVector, context::_Writer
         T -> _writerneedstype!(context, T) || _writerextension!(context, T) !== nothing,
         observed,
     )
+    !needsruntime && kind === :tensor && return nothing
     if !needsruntime && _singletypefamily(logical)
         length(observed) == 1 || return nothing
         storagetype = nullable ? Union{Missing,only(observed)} : only(observed)
@@ -4295,9 +4323,8 @@ function _undictable(x::AbstractVector)
     return _uninferred(_onlyundictable, x)::Bool
 end
 _undictable(::Any) = false
-_undictabletype(::Type{Union{}}) = false
 _undictabletype(T::Type) =
-    T === UUIDs.UUID || T <: AbstractArray && _nestedkind(_WriterContext(), T) === :tensor
+    T === UUIDs.UUID || _isarraytype(T) && _nestedkind(_WriterContext(), T) === :tensor
 _onlyundictable(x) =
     all(y -> y === missing || _undictabletype(typeof(y)), x) && !all(ismissing, x)
 

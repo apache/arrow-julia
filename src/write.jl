@@ -627,11 +627,10 @@ Base.@nospecializeinfer function _writepartition!(
     encoded = _dictencodeflags(names, w.dictencode)
     for j in eachindex(columns)
         col = columns[j]
-        encoded[j] &&
-            !(col isa DictEncode) &&
-            !_uninferred(_hasrefpool, col)::Bool &&
-            !_undictable(col) &&
-            (col = DictEncode(col))
+        if encoded[j] && !(col isa DictEncode) && !_uninferred(_hasrefpool, col)::Bool
+            # Written unencoded, a column read from Arrow keeps its field.
+            _undictable(col) ? (encoded[j] = false) : (col = DictEncode(col))
+        end
         # Inference from values sees the whole partition, not one batch.
         columns[j] = _uninferred(_narrowcolumn, String(names[j]), col)
     end
@@ -965,7 +964,9 @@ function _narrowcolumn(name::String, @nospecialize(col::AbstractVector))
         _WriterContext(name),
     )::Union{Nothing,AbstractVector}
     narrowed === nothing || (col = narrowed)
-    _nestedkind(_WriterContext(name), Base.nonmissingtype(_eltypeof(col))) === :tensor &&
+    T = Base.nonmissingtype(_eltypeof(col))
+    _isarraytype(T) &&
+        _nestedkind(_WriterContext(name), T) === :tensor &&
         return _uninferred(_tensorcolumn, col, name)
     return col
 end

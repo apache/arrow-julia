@@ -16,7 +16,23 @@
 
 # Writing columns of same-size arrays as `arrow.fixed_shape_tensor`.
 
-using Test, Arrow, Tables, Dates, UUIDs, PooledArrays
+using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, ArrowTypes
+
+# Arrays with a mapping, and with a layout, of their own.
+struct TaggedArray <: AbstractMatrix{Int}
+    tag::String
+end
+Base.size(::TaggedArray) = (1, 2)
+Base.getindex(::TaggedArray, i::Int, j::Int) = j
+ArrowTypes.ArrowType(::Type{TaggedArray}) = String
+ArrowTypes.toarrow(x::TaggedArray) = x.tag
+struct FieldsArray <: AbstractMatrix{Int}
+    a::Int
+    b::Int
+end
+Base.size(::FieldsArray) = (1, 2)
+Base.getindex(::FieldsArray, i::Int, j::Int) = j
+ArrowTypes.ArrowKind(::Type{FieldsArray}) = ArrowTypes.StructKind()
 
 @testset "tensor writes" begin
     AC = Arrow.AC
@@ -43,6 +59,7 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays
         Any[A, view(2A, :, :), missing],
         AbstractMatrix[A, 2A],
         [zeros(0, 3), zeros(0, 3)],
+        [fill(missing, 2, 3), missing],
     ]
         bytes = bytesof((; x=v))
         t = Arrow.Table(bytes)
@@ -81,6 +98,15 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays
         end
     end
 
+    @testset "arrays with a mapping write as it says" begin
+        tags = [TaggedArray("a"), TaggedArray("b")]
+        for v in (tags, AbstractMatrix{Int}[tags...], AbstractMatrix[tags...])
+            @test Arrow.Table(bytesof((; x=v))).x == ["a", "b"]
+        end
+        @test Arrow.Table(bytesof((; x=[AbstractMatrix{Int}[tags...]]))).x == [["a", "b"]]
+        @test Arrow.Table(bytesof((; x=[FieldsArray(1, 2)]))).x == [(a=1, b=2)]
+    end
+
     @testset "arrays are not dictionary-encoded" begin
         for (x, kw) in [
             (PooledArray([A, 2A, A]), (;)),
@@ -92,6 +118,18 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays
             @test Arrow.Table(bytes).x == [A, 2A, A]
         end
         @test_throws "column x holds arrays" bytesof((; x=Arrow.DictEncode([A])))
+        # A column that `dictencode` leaves unencoded keeps its field.
+        for v in ([A, 2A], [UUID(1), UUID(2)])
+            table = (; x=v, y=1:2)
+            bytes = bytesof(table; colmetadata=Dict(:x => ["sensor" => "X"]))
+            fields = getfield(Arrow.Table(bytes), :schema).fields
+            for t in (Arrow.Table(bytes), Arrow.Table(bytes; filter=Arrow.col(:y) > 2))
+                again = Arrow.Table(bytesof(t; dictencode=:x))
+                f = getfield(again, :schema).fields[1]
+                @test f.metadata == fields[1].metadata
+                @test ("sensor" => "X") in f.metadata
+            end
+        end
     end
 
     @testset "later tables have the first one's size" begin
@@ -99,21 +137,35 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays
         Arrow.Writer(io) do w
             Arrow.write(w, (; x=[A]))
             Arrow.write(w, (; x=[missing]))
+            Arrow.write(w, (; x=Union{Missing,Matrix{Int}}[missing]))
             Arrow.write(w, (; x=[2A, missing]))
             @test_throws "x holds arrays of size (3, 2), but the schema has arrays of size (2, 3)" Arrow.write(
                 w,
                 (; x=[collect(A')]),
             )
         end
-        @test isequal(collect(Arrow.Table(take!(io)).x), [A, missing, 2A, missing])
+        @test isequal(collect(Arrow.Table(take!(io)).x), [A, missing, missing, 2A, missing])
     end
 
     @testset "errors name the column" begin
         @test_throws "column x holds arrays of different sizes ((2, 3), then (3, 2) at position 3)" bytesof((;
             x=[A, missing, collect(A')],
         ))
-        for v in ([[:a :b]], [[1im 2im]], [[UUID(1) UUID(2)]], [Real[1 2.5]])
-            @test_throws "column x holds $(eltype(v)) values" bytesof((; x=v))
+        for v in (Any[A, Float64.(A)], Any[A, fill(1)])
+            @test_throws "column x holds arrays of different element types" bytesof((; x=v))
+        end
+        cyclic = Matrix{Any}(undef, 1, 1)
+        cyclic[1, 1] = cyclic
+        for v in (
+            [[:a :b]],
+            [[1im 2im], missing],
+            [[UUID(1) UUID(2)]],
+            [Real[1 2.5]],
+            [fill([1 2], 1, 2)],
+            [cyclic],
+        )
+            T = Base.nonmissingtype(eltype(v))
+            @test_throws "column x holds $T values" bytesof((; x=v))
         end
     end
 end

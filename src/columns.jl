@@ -2551,9 +2551,8 @@ function _tensorshape(f::AC.Field)
     f.type isa AC.FixedSizeListType || return nothing
     ext = _arrowtypesextension(f)
     (ext === nothing || ext[1] != _TENSOR_EXTENSION) && return nothing
-    (length(f.children) == 1 && !_hasarrowtypesextension(f.children[1])) || return nothing
-    child = f.children[1]
-    (_viewablelayout(child) && !_nestedvalue(child)) || return nothing
+    length(f.children) == 1 || return nothing
+    _tensorelement(f.children[1]) || return nothing
     shape = _jsonints(ext[2], "shape")
     shape === nothing && return nothing
     perm = _jsonints(ext[2], "permutation")
@@ -2566,6 +2565,10 @@ function _tensorshape(f::AC.Field)
     ) || return nothing
     return (Tuple(shape), Tuple(perm))
 end
+
+# Whether field `f` can hold a tensor's elements: a flat one without a label.
+_tensorelement(f::AC.Field) =
+    !_hasarrowtypesextension(f) && _viewablelayout(f) && !_nestedvalue(f)
 
 # The integers of JSON array `key` in `json`, or nothing.
 function _jsonints(json::AbstractString, key::String)
@@ -2594,6 +2597,7 @@ end
 function _tensornulls(child::AC.Field, d::AC.ArrayData, w::Int)
     c = d.children[1]
     _viewnulls(child, c) || return false
+    child.type isa AC.NullType && return true
     # Null elements under a null tensor are never read.
     rows, rowoff = _validitybits(d)
     elems, elemoff = _validitybits(c)
