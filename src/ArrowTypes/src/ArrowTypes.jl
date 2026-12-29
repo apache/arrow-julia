@@ -120,6 +120,7 @@ arrowname(T) = EMPTY_SYMBOL
 hasarrowname(T) = arrowname(T) !== EMPTY_SYMBOL
 arrowname(::Type{Union{T,Missing}}) where {T} = arrowname(T)
 arrowname(::Type{Union{T,Nothing}}) where {T} = arrowname(T)
+arrowname(::Type{Union{Missing,Nothing}}) = arrowname(Nothing)
 arrowname(::Type{Missing}) = EMPTY_SYMBOL
 arrowname(::Type{Any}) = EMPTY_SYMBOL
 
@@ -137,6 +138,7 @@ const EMPTY_STRING = ""
 arrowmetadata(T) = EMPTY_STRING
 arrowmetadata(::Type{Union{T,Missing}}) where {T} = arrowmetadata(T)
 arrowmetadata(::Type{Union{T,Nothing}}) where {T} = arrowmetadata(T)
+arrowmetadata(::Type{Union{Missing,Nothing}}) = EMPTY_STRING
 arrowmetadata(::Type{Nothing}) = EMPTY_STRING
 arrowmetadata(::Type{Missing}) = EMPTY_STRING
 arrowmetadata(::Type{Any}) = EMPTY_STRING
@@ -193,6 +195,7 @@ fromarrow(::Type{Union{Missing,T}}, ::Missing) where {T} = missing
 fromarrow(::Type{Union{Missing,T}}, x::T) where {T} = x
 fromarrow(::Type{Union{Missing,T}}, x::T) where {T<:NamedTuple} = x # ambiguity fix
 fromarrow(::Type{Union{Missing,T}}, x) where {T} = fromarrow(T, x)
+fromarrow(::Type{Union{Missing,T}}, x::NamedTuple) where {T} = fromarrow(T, x) # ambiguity fix
 
 "NullKind data is not stored physically — the value is constant, so only the length is needed."
 struct NullKind <: ArrowKind end
@@ -237,8 +240,11 @@ ArrowKind(::Type{<:Base.CodeUnits}) = ListKind{true}()
 fromarrow(::Type{T}, ptr::Ptr{UInt8}, len::Int) where {T} =
     fromarrow(T, unsafe_string(ptr, len))
 fromarrow(::Type{T}, x) where {T<:Base.CodeUnits} = Base.CodeUnits(x)
-fromarrow(::Type{Union{Missing,Base.CodeUnits}}, x) =
-    x === missing ? missing : Base.CodeUnits(x)
+# Ambiguity fixes against the generic identity, vector, and struct methods.
+fromarrow(::Type{A}, x::A) where {A<:Base.CodeUnits{T}} where {T} = x
+fromarrow(::Type{A}, x::AbstractVector{T}) where {A<:Base.CodeUnits{T}} where {T} =
+    Base.CodeUnits(String(copyto!(Vector{T}(undef, length(x)), x)))
+fromarrow(::Type{T}, x::NamedTuple) where {T<:Base.CodeUnits} = Base.CodeUnits(x)
 
 ArrowType(::Type{Symbol}) = String
 toarrow(x::Symbol) = String(x)
@@ -261,6 +267,8 @@ const SET = Symbol("JuliaLang.Set")
 arrowname(::Type{<:AbstractSet}) = SET
 JuliaType(::Val{SET}, ::Type{T}) where {T<:AbstractVector{S}} where {S} = Set{S}
 fromarrow(::Type{T}, x) where {T<:AbstractSet} = T(x)
+fromarrow(::Type{T}, x::T) where {T<:AbstractSet} = x # ambiguity fix
+fromarrow(::Type{T}, x::NamedTuple) where {T<:AbstractSet} = T(x) # ambiguity fix
 
 "FixedSizeListKind data are stored in a single contiguous buffer; individual elements can be computed based on the fixed size of the lists"
 struct FixedSizeListKind{N,T} <: ArrowKind end
@@ -333,6 +341,7 @@ fromarrow(
     x::NamedTuple{names,types},
 ) where {names,types<:Tuple} = x
 fromarrow(::Type{T}, x::NamedTuple) where {T} = fromarrow(T, Tuple(x)...)
+fromarrow(::Type{Any}, x::NamedTuple) = x # ambiguity fix
 
 ArrowKind(::Type{<:Tuple}) = StructKind()
 ArrowKind(::Type{Tuple{}}) = StructKind()
@@ -386,6 +395,7 @@ default(::Type{Nothing}) = nothing
 default(::Type{Union{T,Missing}}) where {T} = default(T)
 default(::Type{Union{T,Nothing}}) where {T} = default(T)
 default(::Type{Union{T,Missing,Nothing}}) where {T} = default(T)
+default(::Type{Union{Missing,Nothing}}) = missing
 
 function default(::Type{A}) where {A<:AbstractVector{T}} where {T}
     a = similar(A, 1)

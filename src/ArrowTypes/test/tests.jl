@@ -187,6 +187,42 @@ ArrowTypes.default(::Type{DateTimeTZ}) = DateTimeTZ(0, "UTC")
     @test !ArrowTypes.concrete_or_concreteunion(Union{Real,String})
     @test !ArrowTypes.concrete_or_concreteunion(Any)
 
+    @testset "Types that leave a Union or NTuple parameter unbound" begin
+        for T in (Missing, Nothing, Union{Missing,Nothing}, Tuple{})
+            @test ArrowTypes.arrowmetadata(T) == ""
+            @test ArrowTypes.ArrowKind(T) isa ArrowTypes.ArrowKind
+        end
+        @test ArrowTypes.arrowname(Missing) == Symbol()
+        @test ArrowTypes.arrowname(Nothing) == ArrowTypes.NOTHING
+        @test ArrowTypes.arrowname(Union{Missing,Nothing}) == ArrowTypes.NOTHING
+        @test ArrowTypes.arrowname(Tuple{}) == ArrowTypes.TUPLE
+        @test ArrowTypes.ArrowType(Union{Missing,Nothing}) == Missing
+        @test ArrowTypes.default(Union{Missing,Nothing}) === missing
+        @test ArrowTypes.fromarrow(Missing, missing) === missing
+    end
+
+    @testset "fromarrow method ambiguities" begin
+        cu = codeunits("hey")
+        CU = typeof(cu)
+        @test ArrowTypes.fromarrow(CU, cu) === cu
+        @test ArrowTypes.fromarrow(CU, collect(cu)) == cu
+        @test ArrowTypes.fromarrow(CU, view(collect(cu), 1:2)) == codeunits("he")
+        bytes = collect(cu)
+        @test ArrowTypes.fromarrow(CU, bytes) isa CU
+        @test bytes == cu
+        for T in (Base.CodeUnits, CU)
+            @test ArrowTypes.fromarrow(Union{Missing,T}, missing) === missing
+            @test ArrowTypes.fromarrow(Union{Missing,T}, "hey") == cu
+            @test ArrowTypes.fromarrow(Union{Missing,T}, cu) === cu
+        end
+        # A nullable struct column holds NamedTuples for the custom type to rebuild from.
+        @test ArrowTypes.fromarrow(Union{Missing,Complex{Int}}, (re=1, im=2)) === 1 + 2im
+        @test ArrowTypes.fromarrow(Union{Missing,Tuple{Int,Int}}, (a=1, b=2)) === (1, 2)
+        @test ArrowTypes.fromarrow(Set{Int}, (a=1, b=1)) == Set([1])
+        @test ArrowTypes.fromarrow(Set{Int}, Set([1])) == Set([1])
+        @test ArrowTypes.fromarrow(Any, (a=1,)) === (a=1,)
+    end
+
     @testset "ToArrow" begin
         x = ArrowTypes.ToArrow([1, 2, 3])
         @test x isa Vector{Int}

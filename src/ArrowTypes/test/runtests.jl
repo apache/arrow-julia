@@ -15,6 +15,14 @@
 # specific language governing permissions and limitations
 # under the License.
 
-using Test, ArrowTypes, UUIDs, Sockets, OffsetArrays
+using Test, Aqua, ArrowTypes, UUIDs, Sockets, OffsetArrays
 
 include("tests.jl")
+
+# Package hygiene. Aqua reports every method on `Type{Union{Missing,T}}` or
+# `Type{NTuple{N,T}}` as having an unbound parameter, because `Missing` and `Tuple{}`
+# match them without a `T`. "Types that leave a Union or NTuple parameter unbound"
+# in tests.jl checks that those types reach methods of their own.
+@testset "Aqua" begin
+    Aqua.test_all(ArrowTypes; unbound_args=false)
+end
