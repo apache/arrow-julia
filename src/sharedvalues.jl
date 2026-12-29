@@ -23,10 +23,7 @@ _decimalhost(t::AC.DecimalType) =
     DataDecimals.Decimal{t.precision,t.scale,_decimalstorage(t)}
 _rawdeclaredbasetype(t::AC.DecimalType) =
     t.bits == 32 ? Int32 : t.bits == 64 ? Int64 : Vector{UInt8}
-_rawdeclaredbasetype(t::AC.IntervalType) =
-    t.unit == AC.YEAR_MONTH ? Int32 :
-    t.unit == AC.DAY_TIME ? NamedTuple{(:days, :millis),Tuple{Int32,Int32}} :
-    NamedTuple{(:months, :days, :nanos),Tuple{Int32,Int32,Int64}}
+_rawdeclaredbasetype(t::AC.IntervalType) = AC.juliatype(t)
 
 function _bytescoefficient(::Type{T}, x::AbstractVector{UInt8}) where {T}
     U = unsigned(T)
@@ -95,15 +92,30 @@ function _shareddecimalraw(t::AC.DecimalType, x::DataDecimals.AbstractDecimal)
     return UInt8[(u >> (8 * i)) & 0xff for i = 0:(t.bits ÷ 8 - 1)]
 end
 
-# Public values the writer lowers into interval storage.
-const _IntervalValue = Union{Durations.Duration,Dates.Month,Dates.Year}
+# Lower public values, leaving already lowered intervals alone.
+_sharedintervalraw(t, x, name) = x
 
-function _sharedintervalraw(t::AC.IntervalType, x::Union{Dates.Month,Dates.Year})
+function _sharedintervalraw(t::AC.IntervalType, x::Union{Dates.Month,Dates.Year}, name)
     t.unit == AC.YEAR_MONTH && return Int32(_periodmonths(x))
-    return _sharedintervalraw(t, Durations.Duration(Int32(_periodmonths(x)), 0, 0))
+    return _sharedintervalraw(t, Durations.Duration(Int32(_periodmonths(x)), 0, 0), name)
 end
 
-function _sharedintervalraw(t::AC.IntervalType, x::Durations.Duration)
+function _sharedintervalraw(t::AC.IntervalType, x::Dates.CompoundPeriod, name)
+    duration = try
+        Durations.Duration(x)
+    catch e
+        e isa Union{InexactError,OverflowError} || rethrow()
+        throw(
+            ArgumentError(
+                "column $name contains $x, which does not fit an Arrow interval with Int32 " *
+                "months, Int32 days, and Int64 nanoseconds",
+            ),
+        )
+    end
+    return _sharedintervalraw(t, duration, name)
+end
+
+function _sharedintervalraw(t::AC.IntervalType, x::Durations.Duration, name)
     if t.unit == AC.YEAR_MONTH
         iszero(x.days) && iszero(x.nanoseconds) ||
             throw(ArgumentError("year-month interval cannot hold days or nanoseconds"))
@@ -137,7 +149,11 @@ function _constructsharedpart(name, v, ::Type{D}) where {D<:DataDecimals.Decimal
     # `v`'s type is known at run time; see `_uninferred`.
     return _uninferred(_retaineddecimal, f, v)::Tuple{AC.Field,AC.ArrayData}
 end
-function _constructsharedpart(name, v, ::Type{Durations.Duration})
+function _constructsharedpart(
+    name,
+    v,
+    ::Type{<:Union{Durations.Duration,Dates.CompoundPeriod}},
+)
     t = AC.IntervalType(AC.MONTH_DAY_NANO)
     f = AC.Field(name, t; nullable=Missing <: _eltypeof(v))
     # `v`'s type is known at run time; see `_uninferred`.

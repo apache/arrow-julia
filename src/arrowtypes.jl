@@ -88,7 +88,9 @@ const _FACADE_PERIOD_NAMES = (
     (Dates.Minute, "JuliaLang.Dates.Minute"),
     (Dates.Month, "JuliaLang.Dates.Month"),
     (Dates.Year, "JuliaLang.Dates.Year"),
+    (Dates.CompoundPeriod, "JuliaLang.Dates.CompoundPeriod"),
 )
+const _MonthDayNano = AC.juliatype(AC.IntervalType(AC.MONTH_DAY_NANO))
 # Canonical extensions whose storage is already their public value.
 _quietextension(name::String) = name == "arrow.json" || name == "arrow.opaque"
 
@@ -114,6 +116,7 @@ function _facadejuliatype(name::String, storage)
     name == "arrow.bool8" && return storage === Int8 ? Bool : nothing
     for (P, label) in _FACADE_PERIOD_NAMES
         name == label || continue
+        P === Dates.CompoundPeriod && return storage === _MonthDayNano ? P : nothing
         P <: Union{Dates.Month,Dates.Year} && return storage === Int32 ? P : nothing
         return storage isa Type && storage <: Dates.FixedPeriod ? P : nothing
     end
@@ -141,7 +144,30 @@ function _facadefromarrow(T::Type, f::AC.Field, storage)
     T === Bool && return storage != 0
     T <: Union{Int128,UInt128} && return _uninferred(ArrowTypes._cast, T, storage)
     T <: Union{Dates.Month,Dates.Year} && return convert(T, Dates.Month(storage))
+    T === Dates.CompoundPeriod && return _compoundperiod(storage)
     return convert(T, storage)
+end
+
+# Keep the three components independent. divrem preserves the sign of each
+# remainder, even at typemin, and hours never carry into calendar days.
+function _compoundperiod(x::_MonthDayNano)
+    years, months = divrem(x.months, 12)
+    micros, nanos = divrem(x.nanos, 1000)
+    millis, micros = divrem(micros, 1000)
+    seconds, millis = divrem(millis, 1000)
+    minutes, seconds = divrem(seconds, 60)
+    hours, minutes = divrem(minutes, 60)
+    return Dates.CompoundPeriod(
+        Dates.Year(years),
+        Dates.Month(months),
+        Dates.Day(x.days),
+        Dates.Hour(hours),
+        Dates.Minute(minutes),
+        Dates.Second(seconds),
+        Dates.Millisecond(millis),
+        Dates.Microsecond(micros),
+        Dates.Nanosecond(nanos),
+    )
 end
 
 function _withoutownextension(f::AC.Field, t::AC.ArrowType=f.type; nullable=f.nullable)
@@ -269,11 +295,7 @@ function _arrowtypesprimitivebasetype(f::AC.Field)
     if t isa AC.DecimalType
         return t.bits == 32 ? Int32 : t.bits == 64 ? Int64 : Vector{UInt8}
     end
-    if t isa AC.IntervalType
-        return t.unit == AC.YEAR_MONTH ? Int32 :
-               t.unit == AC.DAY_TIME ? NamedTuple{(:days, :millis),Tuple{Int32,Int32}} :
-               NamedTuple{(:months, :days, :nanos),Tuple{Int32,Int32,Int64}}
-    end
+    t isa AC.IntervalType && return AC.juliatype(t)
     return Any
 end
 
@@ -1623,6 +1645,8 @@ function _arrowtypesvalue(ctx::_ArrowTypesContext, f::AC.Field, x)
     # physical storage of public-domain values such as `nothing` and must lift.
     x === missing && !routednull && !(f.type isa AC.NullType) && return missing
     storage = _arrowtypesstoragevalue(ctx, f, x; extension_shape=true)
+    target === Dates.CompoundPeriod &&
+        _chargevector!(ctx.budget, Dates.Period, 9, "compound period components")
     # Reserve the lifted value plus the dynamic-dispatch temporaries around
     # the fromarrow hook. Childless (flat scalar) storage leaves about 140
     # bytes of boxes per lifted value; container storage's per-element

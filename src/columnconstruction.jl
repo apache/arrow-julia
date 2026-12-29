@@ -84,7 +84,7 @@ Base.@nospecializeinfer function _nativepart(
                 "(Int64[] or String[], say)",
             ),
         )
-    elseif T <: Union{DataDecimals.Decimal,Durations.Duration}
+    elseif T <: Union{DataDecimals.Decimal,Durations.Duration,Dates.CompoundPeriod}
         return _uninferred(_constructsharedpart, name, v, T)
     elseif T <: Durations.Timestamp
         isconcretetype(T) || throw(
@@ -800,9 +800,12 @@ function _structpart(spec, v::AbstractVector, context)
     present = Bool[x !== missing for x in v]
     nc = count(!, present)
     _checknulls(spec, nc)
-    # Retained rows are typed NamedTuples with the field's names, or rows
-    # materialized under labels (ordered `Pair` vectors).
-    typed = R <: NamedTuple && isconcretetype(R) || !(spec isa AC.Field)
+    # Retained rows are of one struct type (a `NamedTuple`, a `Tuple`, or a type
+    # written by its fields) with the field's names, or untyped rows (ordered
+    # `Pair` vectors).
+    typed =
+        !(spec isa AC.Field) ||
+        isconcretetype(R) && isstructtype(R) && !(R <: AbstractVector)
     if spec isa AC.Field
         typed ? _checkrownames(spec, R) : _validateretainedstructrows(spec, v)
     end
@@ -2022,6 +2025,7 @@ _arrowtypesnativetype(T) =
         Dates.DateTime,
         Dates.Time,
         Dates.Period,
+        Dates.CompoundPeriod,
         DataDecimals.Decimal,
         Durations.Duration,
         Durations.Timestamp,
@@ -3443,38 +3447,16 @@ end
 
 function _retainedinterval(f::AC.Field, v::AbstractVector)
     t = f.type::AC.IntervalType
-    v = [x isa _IntervalValue ? _sharedintervalraw(t, x) : x for x in v]
-    present = _retainedvalidity(f, v)
-    if t.unit == AC.YEAR_MONTH
-        values = Int32[
-            x === missing ? Int32(0) :
-            x isa Int32 ? x :
-            throw(ArgumentError("column $(f.name) must contain Int32 intervals")) for
-            x in v
-        ]
-    elseif t.unit == AC.DAY_TIME
-        T = NamedTuple{(:days, :millis),Tuple{Int32,Int32}}
-        values = T[
-            x === missing ? T((0, 0)) :
-            x isa T ? x :
-            throw(ArgumentError("column $(f.name) must contain $T intervals")) for
-            x in v
-        ]
-    else
-        T = NamedTuple{(:months, :days, :nanos),Tuple{Int32,Int32,Int64}}
-        values = T[
-            x === missing ? T((0, 0, 0)) :
-            x isa T ? x :
-            throw(ArgumentError("column $(f.name) must contain $T intervals")) for
-            x in v
-        ]
+    blank = _sharedintervalraw(t, zero(Durations.Duration), f.name)
+    function lower(x)
+        raw = _sharedintervalraw(t, x, f.name)
+        raw isa typeof(blank) ||
+            throw(ArgumentError("column $(f.name) must contain $(typeof(blank)) intervals"))
+        return raw
     end
-    d = AC.ArrayData(
-        t,
-        length(v),
-        [AC._bitmapbuffer(present), AC._databuffer(values)];
-        nullcount=count(!, present),
-    )
+    values, validity, nc = _nullablevalues(typeof(blank), v, blank, lower)
+    _checknulls(f, nc)
+    d = AC.ArrayData(t, length(v), [validity, AC._databuffer(values)]; nullcount=nc)
     return _retainedfield(f), d
 end
 

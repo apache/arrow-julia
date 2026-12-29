@@ -2959,6 +2959,98 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         ))
     end
 
+    @testset "compound periods" begin
+        CP = Dates.CompoundPeriod
+        D = Durations.Duration
+        rt(t) = Arrow.Table(Arrow.tobuffer(t))
+        x = Month(14) + Week(1)
+        y = Month(-13) + Day(1) + Nanosecond(-90_061_002_003_004)
+        periods = [x, y, CP(), CP(Second(1)), Quarter(1) + Day(1), Day(1) - Hour(1)]
+        for col in (
+            periods,
+            [periods; missing],
+            Any[x, y],
+            CP[],
+            Union{Missing,CP}[missing],
+            view(periods, 2:4),
+            Arrow.DictEncode(periods),
+        )
+            t = rt((; x=col))
+            f = only(getfield(t, :schema).fields)
+            @test Arrow._fieldmetavalue(f, "ARROW:extension:name") ==
+                  "JuliaLang.Dates.CompoundPeriod"
+            for back in (t, rt(t))
+                @test Base.nonmissingtype(eltype(back.x)) === CP
+                @test ismissing.(back.x) == ismissing.(col)
+                @test collect(skipmissing(back.x)) == collect(skipmissing(col))
+            end
+        end
+        t = rt((; x=periods))
+        @test !isequal(t.x[1], x)
+        @test Dates.periods(t.x[1]) == Period[Year(1), Month(2), Day(7)]
+        @test Dates.periods(t.x[2]) == Period[
+            Year(-1),
+            Month(-1),
+            Day(1),
+            Hour(-25),
+            Minute(-1),
+            Second(-1),
+            Millisecond(-2),
+            Microsecond(-3),
+            Nanosecond(-4),
+        ]
+        # Check the stored components themselves. Dates considers 24 hours equal to a day.
+        values = [
+            CP(Day(1)),
+            CP(Hour(24)),
+            Day(1) - Hour(1),
+            Month(typemax(Int32)) + Day(typemin(Int32)) + Nanosecond(typemax(Int64)),
+            Month(typemin(Int32)) + Day(typemax(Int32)) + Nanosecond(typemin(Int64)),
+        ]
+        for tbl in ((; x=values), rt((; x=values)))
+            ipc = Arrow.readstream(take!(Arrow.tobuffer(tbl)))
+            f = only(ipc.schema.fields)
+            @test f.type == Arrow.AC.IntervalType(Arrow.AC.MONTH_DAY_NANO)
+            raw = Arrow.AC.materialize(f, only(only(ipc.batches).columns))
+            @test [D(r.months, r.days, r.nanos) for r in raw] == D.(values)
+        end
+        for bad in (
+            Year(1) + Month(typemax(Int32)),
+            Week(-1) + Day(typemin(Int32)),
+            Hour(1) + Nanosecond(typemax(Int64)),
+            Hour(typemax(Int64)) + Day(1),
+        )
+            @test_throws r"column span .*does not fit an Arrow interval" Arrow.tobuffer((;
+                span=[bad]
+            ))
+        end
+        # Only the totals need to fit.
+        @test rt((; x=[Hour(2_562_048) - Minute(60)])).x == [CP(Hour(2_562_047))]
+        large = Microsecond(typemax(Int64)) - Millisecond(typemax(Int64) ÷ 1000)
+        @test rt((; x=[large])).x == [CP(Microsecond(807))]
+        # Dates keeps quarters apart from months when it compares.
+        @test rt((; x=[Quarter(1) + Month(1)])).x == [CP(Month(4))]
+        for col in ([(x, 1)], Union{CP,D}[x, D(x)])
+            @test rt(rt((; x=col))).x == col
+        end
+        io = IOBuffer()
+        Arrow.Writer(io) do w
+            Arrow.write(w, (; x=[y]))
+            Arrow.write(w, (; x=[x, x]))
+        end
+        bytes = take!(io)
+        opts = (; filter=Tables.colcmp(==, Arrow.col(:x), x), limit=1, select=(:x => D,))
+        @test Arrow.Table(bytes; opts...).x == [D(x)]
+        @test [v for batch in Arrow.Stream(bytes; opts...) for v in batch.x] == [D(x)]
+
+        # A stream with a reflected CompoundPeriod keeps its struct and list of periods.
+        io = Arrow.tobuffer((; x=[(; periods=Dates.periods(x))]))
+        Arrow.append(io, (; x=[x, CP()]))
+        @test_throws ArgumentError Arrow.append(io, (; x=[y]))
+        rows = Arrow.Table(take!(io)).x
+        @test [last(only(row)) for row in rows] == [Dates.periods(x), Dates.periods(x), Period[]]
+    end
+
     @testset "canonical extension reads" begin
         AC = Arrow.AC
         ext(name) = ["ARROW:extension:name" => name, "ARROW:extension:metadata" => ""]
