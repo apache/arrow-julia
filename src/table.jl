@@ -2363,5 +2363,86 @@ function Base.show(io::IO, s::Stream)
         print(io, "Arrow.Stream with ", n, n == 1 ? " record batch, " : " record batches, ")
         print(io, cols, ", and schema:\n")
     end
-    show(IOContext(io, :print_schema_header => false), Tables.schema(s))
+    _showschema(io, _schematable(s))
+end
+function Base.show(io::IO, t::Table)
+    print(io, "Arrow.Table with ", Tables.rowcount(t), " rows, ")
+    print(io, DataAPI.ncol(t), " columns, and schema:\n")
+    _showschema(io, t)
+end
+
+# Print the column names and types of `t`, one column to a line. The type of a
+# nested column names every type inside it, so its text can run to thousands of
+# characters, which take Julia a second to make. Under `:limit`, as at the REPL,
+# a type is shown only as far as it fits its line. The text goes through a string,
+# whose methods the package precompiles.
+_showschema(io::IO, t::Table) = print(io, sprint(_printschema, t; context=io))
+function _printschema(io::IO, t::Table)
+    names = getfield(t, :names)
+    width = typemax(Int)
+    if get(io, :limit, false) === true
+        namewidth = maximum(nm -> textwidth(repr(nm)), names; init=0)
+        # `print_matrix` puts one space before a row and two after each column, and
+        # leaves out columns unless that is narrower than the screen.
+        width = max(displaysize(io)[2] - namewidth - 6, _MIN_SHOWN_TYPE_WIDTH)
+    end
+    types = Any[_ShownType(_eltypeof(c), width) for c in getfield(t, :columns)]
+    Base.print_matrix(io, hcat(names, types))
+end
+
+const _MIN_SHOWN_TYPE_WIDTH = 32
+
+# A type shown in at most `width` columns. `print_matrix` shows a cell several
+# times, and only the cells that fit the screen, so the text is made on first use.
+mutable struct _ShownType
+    const type::Type
+    const width::Int
+    text::String
+    _ShownType(T::Type, width::Int) = new(T, width)
+end
+function Base.show(io::IO, t::_ShownType)
+    isdefined(t, :text) || (t.text = _typetext(io, t.type, t.width))
+    print(io, t.text)
+end
+
+function _typetext(io::IO, @nospecialize(T::Type), width::Int)
+    width == typemax(Int) && return sprint(show, T; context=io)
+    text = sprint(
+        show,
+        _typehead(T, Ref(width ÷ 2 + 1));
+        context=IOContext(io, :color => false),
+    )
+    textwidth(text) <= width && return text
+    out = IOBuffer()
+    left = width - 1
+    for c in text
+        left -= textwidth(c)
+        left < 0 && break
+        print(out, c)
+    end
+    print(out, '…')
+    return String(take!(out))
+end
+
+# `T` with only its first `left[]` nested types, in the order they print; `Any`
+# replaces the others. Each type prints a name and a separator, so the text starts
+# with at least `2left[] - 1` characters of the text of `T`.
+function _typehead(@nospecialize(T), left::Base.RefValue{Int})
+    left[] > 0 || return Any
+    left[] -= 1
+    T isa Union && return Union{(_typehead(S, left) for S in Base.uniontypes(T))...}
+    isconcretetype(T) || return T
+    if T <: NamedTuple
+        n = min(fieldcount(T), left[] + 1)
+        types = Any[_typehead(fieldtype(T, i), left) for i = 1:n]
+        return NamedTuple{fieldnames(T)[1:n],Tuple{types...}}
+    end
+    T <: Tuple && return Tuple{(_typehead(S, left) for S in fieldtypes(T))...}
+    T <: ListValue && return ListValue{_typehead(eltype(T), left)}
+    T <: Vector && return Vector{_typehead(eltype(T), left)}
+    if T <: MapValue
+        K = _typehead(keytype(T), left)
+        return MapValue{K,_typehead(valtype(T), left)}
+    end
+    return T
 end

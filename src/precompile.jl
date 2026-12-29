@@ -171,6 +171,7 @@ PrecompileTools.@setup_workload begin
         bytes = take!(seekstart(io))
         tbl = Table(bytes)
         Tables.columntable(tbl)
+        show(IOContext(IOBuffer(), :limit => true), MIME"text/plain"(), tbl)
         Table(
             bytes;
             scan=Tables.Scan(

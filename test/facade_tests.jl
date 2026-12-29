@@ -657,6 +657,60 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         @test first(s).b == tbl.b
     end
 
+    @testset "showing a table with deeply nested types" begin
+        plain(x; kw...) =
+            sprint(show, MIME"text/plain"(), x; context=IOContext(devnull, kw...))
+        rows = [(x=1, y=[(z=1,)]), (x=2, y=[(z=2,)])]
+        bytes = take!(Arrow.tobuffer((a=[1, 2], bb=[1.5, missing], c=rows)))
+        t = Arrow.Table(bytes)
+        text = """
+        schema:
+         :a   Int64
+         :bb  Union{Missing, Float64}
+         :c   @NamedTuple{x::Int64, y::Arrow.ListValue{@NamedTuple{z::Int64}}}"""
+        shown = "Arrow.Table with 2 rows, 3 columns, and " * text
+        @test plain(t) == shown
+        @test plain(t; limit=true, displaysize=(24, 80)) == shown
+        @test endswith(plain(Arrow.Stream(bytes)), text)
+
+        # Each level names the type below it twice, so the full name of the
+        # innermost column doubles in length at each level.
+        nest(k) = k == 0 ? "leaf" : (left=nest(k - 1), right=nest(k - 1))
+        bytes = take!(Arrow.tobuffer((id=[1], deep=[nest(3)], größe=[nest(2)])))
+        for t in (Arrow.Table(bytes), Arrow.Stream(bytes)), width in (60, 100)
+            lines = split(plain(t; limit=true, displaysize=(24, width)), '\n')[2:end]
+            @test length(lines) == 3
+            @test lines[1] == " :id     Int64"
+            for line in lines[2:3]
+                @test textwidth(line) == width - 3
+                @test occursin("  @NamedTuple{left::", line) && endswith(line, "…")
+            end
+            # Without `:limit` the types are whole.
+            @test occursin(string(Tables.schema(t).types[2]), plain(t))
+        end
+        # A narrow screen still shows the start of each type, in whole characters.
+        T = NamedTuple{(Symbol("é"^100),),Tuple{Int}}
+        for width = 32:36
+            text = Arrow._typetext(IOBuffer(), T, width)
+            @test isvalid(text) && textwidth(text) == width && endswith(text, "é…")
+        end
+    end
+
+    @testset "column access infers a vector" begin
+        t = Arrow.Table(Arrow.tobuffer((a=[1, 2], b=["x", "y"])))
+        for (f, K) in (
+            (Tables.getcolumn, Symbol),
+            (Tables.getcolumn, Int),
+            (getproperty, Symbol),
+            (getindex, Symbol),
+            (getindex, Int),
+            (getindex, String),
+        )
+            @test only(Base.return_types(f, (Arrow.Table, K))) <: AbstractVector
+        end
+        @test t.b == t["b"] == t[2] == ["x", "y"]
+    end
+
     @testset "Stream batches take the read keywords" begin
         parts = [(x=collect(1:4) .+ 4k, s=string.(collect(1:4) .+ 4k)) for k = 0:2]
         xs(stream) = reduce(vcat, [collect(t.x) for t in stream]; init=Int[])
