@@ -2644,10 +2644,14 @@ function _tensorrows(
     return out
 end
 
+_reversedims(a::AbstractArray) = permutedims(a, ndims(a):-1:1)
+# Julia 1.10's `permutedims` throws for these.
+_reversedims(a::AbstractArray{<:Any,0}) = a
+
 # Row-major storage: reverse the dimensions to reshape, then back.
 function _tensorvalue(flat, shape, perm)
     N = length(shape)
-    physical = permutedims(reshape(flat, reverse(shape)), N:-1:1)
+    physical = _reversedims(reshape(flat, reverse(shape)))
     return perm == Tuple(1:N) ? physical : permutedims(physical, perm)
 end
 
@@ -2661,6 +2665,6 @@ function _tensorstorage(v::AbstractVector, (shape, perm), name)
         row isa AbstractArray && size(row) == logicalshape ||
             throw(ArgumentError("column $name requires tensor rows of size $logicalshape"))
         physical = perm == Tuple(1:N) ? row : permutedims(row, inverse)
-        return vec(permutedims(physical, N:-1:1))
+        return vec(_reversedims(physical))
     end
 end
