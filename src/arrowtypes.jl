@@ -103,24 +103,26 @@ function _nullsarenothing(f::AC.Field)
 end
 
 # Field `f` without the label: its nulls read as `missing`.
-_withmissingnulls(f::AC.Field) = _relabelnulls(f, Pair{String,String}[])
-# Field `f` with the label: its nulls are `nothing`.
-_withnothingnulls(f::AC.Field) = _relabelnulls(f, [_NULL_KEY => _NULL_NOTHING])
+_withmissingnulls(f::AC.Field; nullable=f.nullable) =
+    _relabelnulls(f, Pair{String,String}[], nullable)
+# Field `f` with the label: its nulls are `nothing`. Nullable even when no value
+# it was built from is null: the label means nothing on another field.
+_withnothingnulls(f::AC.Field) = _relabelnulls(f, [_NULL_KEY => _NULL_NOTHING], true)
 
-function _relabelnulls(f::AC.Field, label)
+function _relabelnulls(f::AC.Field, label, nullable::Bool)
     children = f.children
     pairs = Pair{String,String}[]
     f.metadata === nothing ||
         append!(pairs, kv for kv in f.metadata if first(kv) != _NULL_KEY)
     if f.type isa AC.RunEndEncodedType
-        children = AC.Field[children[1], _relabelnulls(children[2], label)]
+        children = AC.Field[children[1], _relabelnulls(children[2], label, nullable)]
     else
         append!(pairs, label)
     end
     return AC.Field(
         f.name,
         f.type;
-        f.nullable,
+        nullable,
         metadata=(isempty(pairs) ? nothing : pairs),
         children,
     )
@@ -129,6 +131,9 @@ end
 # Element type `T` of a column of missing values, with `nothing` for them.
 _nothingtype(::Type{Any}) = Any
 _nothingtype(T::Type) = Union{Nothing,Base.nonmissingtype(T)}
+# Element type `T` of field `f`'s column without its nulls.
+_nonnulltype(f::AC.Field, T::Type) =
+    _nullsarenothing(f) ? Base.nonnothingtype(T) : Base.nonmissingtype(T)
 
 # ---------------------------------------------------------------------------
 # Mappings the facade owns, consulted before ArrowTypes.jl's hooks: canonical
@@ -938,7 +943,7 @@ function _arrowtypesstoragebasetype(ctx::_ArrowTypesContext, f::AC.Field)
     end
     if t isa AC.RunEndEncodedType
         length(f.children) == 2 || return Any
-        return Base.nonmissingtype(_arrowtypeslogicaleltype(ctx, f.children[2]))
+        return _nonnulltype(f.children[2], _arrowtypeslogicaleltype(ctx, f.children[2]))
     end
     if t isa Union{AC.ListType,AC.ListViewType}
         length(f.children) == 1 || return Vector{Any}
@@ -1439,7 +1444,7 @@ function _arrowtypesstoragevalue(
             tgt = _arrowtypestarget(ctx, f)
             NT =
                 tgt[2] !== nothing ? tgt[3] :
-                tgt[1] === false ? Base.nonmissingtype(_arrowtypeslogicaleltype(ctx, f)) :
+                tgt[1] === false ? _nonnulltype(f, _arrowtypeslogicaleltype(ctx, f)) :
                 _arrowtypesstoragebasetype(ctx, f)
             if NT <: NamedTuple
                 _chargevector!(
@@ -1523,7 +1528,7 @@ function _arrowtypesstoragevalue(
             tgt = _arrowtypestarget(ctx, f)
             D =
                 tgt[2] !== nothing ? tgt[3] :
-                tgt[1] === false ? Base.nonmissingtype(_arrowtypeslogicaleltype(ctx, f)) :
+                tgt[1] === false ? _nonnulltype(f, _arrowtypeslogicaleltype(ctx, f)) :
                 _arrowtypesstoragebasetype(ctx, f)
             if D <: Dict
                 _chargedict!(

@@ -358,6 +358,24 @@ end
 _nothingasmissing(v::AbstractVector) = Nothing <: _eltypeof(v) ? _NothingAsMissing(v) : v
 _nothingasmissing(v::_NothingColumn) = v.data
 _nothingasmissing(v::DictEncode) = DictEncode(_nothingasmissing(v.data))
+# A pooled column stays one, its `nothing` category a missing one.
+function DataAPI.refpool(v::_NothingAsMissing)
+    pool = DataAPI.refpool(v.data)
+    return pool === nothing ? nothing : _nothingasmissing(pool)
+end
+DataAPI.refarray(v::_NothingAsMissing) = DataAPI.refarray(v.data)
+
+# Whether values of type `T` can write as a column that keeps its own nulls:
+# not as a union (see `_commonfield`) or a Null column.
+function _nullablelayout(name::String, T::Type, context)
+    if T isa Union
+        f = _commonfield(name, T, context)
+        return f !== nothing && _nothinglayout(f)
+    end
+    declared = _writerstoragetype!(context, T)
+    return !(declared isa Union) &&
+           !(_writerkind!(context, declared) isa ArrowTypes.NullKind)
+end
 
 """
 The `Union{Nothing,T}` column `v` as a nullable `T` column whose field says that
@@ -371,8 +389,14 @@ function _nothingpart(
     narrowabstract,
 )
     values = _uninferred(_nothingasmissing, v)::AbstractVector
+    if narrowabstract
+        narrowed = _uninferred(_narrowabstractcolumn, name, values, context)
+        narrowed === nothing || (values = narrowed)
+    end
+    # Asked before the values build, so that a union in a union builds once.
+    _nullablelayout(name, Base.nonmissingtype(_eltypeof(values)), context) || return nothing
     f, d = try
-        _constructpart(name, values; context, narrowabstract)
+        _constructpart(name, values; context, narrowabstract=false)
     catch err
         err isa ArgumentError || rethrow()
         return nothing
@@ -392,7 +416,8 @@ function _checknomissing(f::AC.Field, v)
             ArgumentError(
                 "column $(f.name) holds missing values, but its field's nulls are " *
                 "`nothing` (it was written from a Union{Nothing,T} column); replace them " *
-                "with nothing, or write them as a fresh column",
+                "with nothing, or, to keep both, give the column a " *
+                "Union{Missing,Nothing,T} element type from its first table on",
             ),
         )
     return nothing
@@ -1234,12 +1259,26 @@ _unionfits(c::AC.Field, probe::AC.Field; exact::Bool) =
     (exact ? _asretained(c, probe) !== nothing : _samefamily(c, probe)) ||
     c.type isa AC.UnionType && any(cc -> _unionfits(cc, probe; exact), c.children)
 
+# The value child of `f`, when `f` is the union that Arrow.jl 3.0 wrote for the
+# `Union{Nothing,T}` values whose fresh field is `built`, or nothing.
+function _nothingunionchild(f::AC.Field, built::AC.Field)
+    f.type isa AC.UnionType && length(f.children) == 2 && _nullsarenothing(built) ||
+        return nothing
+    isnothingchild(c) =
+        c.type isa AC.NullType &&
+        _fieldmetavalue(c, _EXTENSION_NAME_KEY) == String(ArrowTypes.NOTHING)
+    k = findfirst(!isnothingchild, f.children)
+    return k !== nothing && isnothingchild(f.children[3 - k]) ? f.children[k] : nothing
+end
+
 # Fields of one layout family, label for label and child for child: the same
 # type, or utf8 or binary at any width (offsets or views), a list, list view,
 # or fixed-size list at any width, a timestamp without a zone (or Date64) at
 # any unit, a duration or time at any unit, a decimal of one precision and
 # scale at any width.
 function _samefamily(f::AC.Field, built::AC.Field)
+    child = _nothingunionchild(f, built)
+    child === nothing || return _samefamily(child, _withmissingnulls(built; nullable=false))
     family = _layoutfamily(f.type)
     (
         AC.typeequal(f.type, built.type) ||
@@ -1263,9 +1302,14 @@ _layoutfamily(t::AC.ArrowType) =
 """
 A freshly built field as the retained field `f` declares it, or nothing when
 their layouts differ. Names, nullability, and metadata come from `f`; a fresh
-field may be non-nullable where `f` is nullable.
+field may be non-nullable where `f` is nullable, and a `Union{Nothing,T}` one
+may be the union it was before (see `_nothingunionchild`).
 """
 function _asretained(f::AC.Field, built::AC.Field)
+    child = _nothingunionchild(f, built)
+    child === nothing ||
+        return _asretained(child, _withmissingnulls(built; nullable=false)) === nothing ?
+               nothing : f
     AC.typeequal(f.type, built.type) &&
     (f.nullable || !built.nullable) &&
     _extensionpairs(f) == _extensionpairs(built) &&
@@ -2413,6 +2457,21 @@ function _constructarrowtypespart(name::String, v::AbstractVector; context=nothi
     end
 end
 
+# The field that an empty column of each member of `Union` `U` writes as, or
+# nothing when they differ or one has no type to infer.
+function _commonfield(name::String, U::Union, context)
+    members = Base.uniontypes(U)
+    all(isconcretetype, members) || return nothing
+    try
+        fields = AC.Field[first(_constructpart(name, M[]; context)) for M in members]
+        same(f) = _conformancemismatch(fields[1], f; exact=true) === nothing
+        return all(same, fields) ? fields[1] : nothing
+    catch err
+        err isa ArgumentError || rethrow()
+        return nothing
+    end
+end
+
 function _constructarrowtypespart_impl(name::String, v::AbstractVector, logical; context)
     # VersionNumber's legacy reflected representation contains variable-length
     # tuples, so Arrow 3.0 writes String extension storage instead. ArrowTypes'
@@ -2444,34 +2503,23 @@ function _constructarrowtypespart_impl(name::String, v::AbstractVector, logical;
         # A Julia Union writes one Arrow child per member, except members that
         # all write one field (several string types, two structs stored as
         # Int32 without a label): they write one column of it.
-        members = Base.uniontypes(logical)
-        merged = if all(isconcretetype, members)
+        f = _commonfield(name, logical, context)
+        if f !== nothing
+            f = AC.Field(
+                f.name,
+                f.type;
+                nullable=Missing <: _eltypeof(v),
+                metadata=_fieldmetadata(f),
+                children=f.children,
+            )
             try
-                fields =
-                    AC.Field[first(_constructpart(name, M[]; context)) for M in members]
-                if all(
-                    f -> _conformancemismatch(fields[1], f; exact=true) === nothing,
-                    fields,
-                )
-                    f = fields[1]
-                    f = AC.Field(
-                        f.name,
-                        f.type;
-                        nullable=Missing <: _eltypeof(v),
-                        metadata=_fieldmetadata(f),
-                        children=f.children,
-                    )
-                    _constructpart(f, v; context)
-                end
+                return _constructpart(f, v; context)
             catch err
-                # A member whose empty column has no type to infer, or rows the
-                # one field's builder does not take (plain structs), write as
-                # a union.
+                # Rows the one field's builder does not take (plain structs)
+                # write as a union.
                 err isa ArgumentError || rethrow()
-                nothing
             end
         end
-        merged === nothing || return merged
         f, d = _arrowtypesunioncolumn(name, v; context)
         return _arrowtypeslogicalfield(context, f, logical), d
     end
@@ -4240,7 +4288,7 @@ _hasrefpool(::Any) = false
 # values), which a pooled column or `dictencode` writes unencoded: pyarrow
 # cannot read a dictionary of arrow.uuid values.
 function _uuidvalues(x::AbstractVector)
-    T = Base.nonmissingtype(_eltypeof(x))
+    T = Base.nonnothingtype(Base.nonmissingtype(_eltypeof(x)))
     T === UUIDs.UUID && return true
     isconcretetype(T) && return false
     # The scan compiles for the column's own type (see `_uninferred`).
@@ -4335,7 +4383,10 @@ function _constructcolumnparts(
     growable::Bool=false,
     pool=nothing,
 )
-    if retained === nothing ? _pooledintent(v, refpools) && _holdsnothing(_eltypeof(v)) :
+    dictintent =
+        retained !== nothing && retained.type isa AC.DictionaryType ||
+        (retained === nothing || v isa DictEncode) && _pooledintent(v, refpools)
+    if retained === nothing ? dictintent && _holdsnothing(_eltypeof(v)) :
        _nullsarenothing(retained)
         labelled = _nothingcolumnparts(
             name,
@@ -4362,9 +4413,6 @@ function _constructcolumnparts(
         return _withfieldmetadata(_retainedfield(retained), metadata), int8data
     end
     fieldname = String(name)
-    dictintent =
-        retained !== nothing && retained.type isa AC.DictionaryType ||
-        (retained === nothing || v isa DictEncode) && _pooledintent(v, refpools)
     # A dictionary's pool outlives its batch, so it never takes reused buffers.
     context =
         _WriterContext(fieldname; stringview, largelists, pool=dictintent ? nothing : pool)
@@ -4408,11 +4456,9 @@ function _nothingcolumnparts(name, v, retained, poolhint, metadata; refpools, kw
     if retained !== nothing
         _checknomissing(retained, v)
         retained = _withmissingnulls(retained)
-    elseif !(v isa DictEncode)
-        # The values and pool below are no ref-pool column.
-        v, hint = _uninferred(_refpoolvalues, v)::Tuple
-        v = DictEncode(v)
-        poolhint === nothing && (poolhint = hint)
+    else
+        T = Base.nonnothingtype(_eltypeof(v))
+        _nullablelayout(String(name), T, _WriterContext(String(name))) || return nothing
     end
     f, d = _constructcolumnparts(
         name,
@@ -4434,6 +4480,8 @@ function _missinghint(hint)
     Nothing <: _eltypeof(values) || return hint
     kept = _nothingasmissing(values)
     mapped = [x for (i, x) in enumerate(kept) if i <= prefix || x !== missing]
+    # Without a category there is no hint, and the values' type gives the pool's.
+    isempty(mapped) && return nothing
     return hint isa _PoolHint ? _PoolHint(mapped, prefix) : mapped
 end
 

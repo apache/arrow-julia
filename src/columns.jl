@@ -1870,6 +1870,25 @@ Base.@propagate_inbounds function Base.getindex(v::_NothingColumn{T}, i::Int) wh
     x = v.data[i]
     return (x === missing ? nothing : x)::T
 end
+# `data` copies and gathers as its own kind of column does, so that strings
+# leave the source's bytes, and a dictionary column stays pooled.
+function Base.copy(v::_NothingColumn{T}) where {T}
+    c = _NothingColumn(_copycolumn(v.data))
+    return c.data isa PooledArrays.PooledArray ? PooledArrays.PooledArray(c) :
+           _copyrows(T, c)
+end
+_rowsof(v::_NothingColumn, rows) = _NothingColumn(_rowsof(v.data, rows))
+# A dictionary column keeps its encoding (its pool's index 0 holds the null).
+Base.axes(v::_NothingColumn) = axes(v.data)
+DataAPI.refarray(v::_NothingColumn) =
+    DataAPI.refpool(v.data) === nothing ? v : DataAPI.refarray(v.data)
+function DataAPI.refpool(v::_NothingColumn)
+    pool = DataAPI.refpool(v.data)
+    return pool === nothing ? nothing : _NothingColumn(pool)
+end
+DataAPI.levels(
+    v::_NothingColumn{<:Any,<:Union{DictEncoded,ChainedVector{<:Any,<:DictEncoded}}},
+) = DataAPI.levels(v.data)
 # The type of `data` is known at run time; see `_uninferred`.
 _nothingcolumn(data::AbstractVector) = _uninferred(_NothingColumn, data)::AbstractVector
 

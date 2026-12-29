@@ -1843,6 +1843,10 @@ function _conformdictionary(name::Symbol, col, expected::AC.Field, written; grow
     !expected.nullable &&
         AC.nullcount(data) > 0 &&
         return nothing, "$name holds missing values, but the schema field is not nullable"
+    AC.nullcount(data) > 0 &&
+        _nullsarenothing(field) &&
+        return nothing,
+        "$name holds nothing values, but the nulls of the schema field are missing"
     localpool = data.dictionary::AC.ArrayData
     # The written categories keep their indices; the local ones not among
     # them follow. The written pool's index stays on the writer (`growth`),

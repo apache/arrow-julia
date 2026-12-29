@@ -909,10 +909,10 @@ end
 # branch afterward, so leaf conversion cannot run as a post-pass.
 # So does a null that stands for `nothing`: a root column's are replaced last.
 function _publicvalue(f::AC.Field, d::AC.ArrayData, i::Int64, budget, convertleaf::Bool)
-    if convertleaf && _nullsarenothing(f)
-        x = _publicvalue(_withmissingnulls(f), d, i, budget, true)
-        return x === missing ? nothing : x
-    end
+    x = _publicornull(f, d, i, budget, convertleaf)
+    return convertleaf && x === missing && _nullsarenothing(f) ? nothing : x
+end
+function _publicornull(f::AC.Field, d::AC.ArrayData, i::Int64, budget, convertleaf::Bool)
     t = f.type
     if t isa AC.DictionaryType
         AC.isvalid_at(d, i) || return missing
@@ -1317,9 +1317,9 @@ function _buildcolumns(
     for (p, i) in enumerate(idxs)
         f = fields[i]
         _viewable(f) || continue
-        labelled = _nullsarenothing(f)
-        labelled && (f = _withmissingnulls(f))
         if _isstringlayout(f.type)
+            labelled = _nullsarenothing(f)
+            labelled && (f = _withmissingnulls(f))
             datas = _columndatas(batches, i)
             T = _vieweltype(f, datas, views)
             b = _stringbuild(T, datas, views.budget, rows)

@@ -25,7 +25,8 @@
 
 A column's element type comes from its Arrow type alone, never from its values, so an
 empty or all-missing column has the same type as a full one. A nullable field's elements
-are `Union{Missing,T}`.
+are `Union{Missing,T}`, or `Union{Nothing,T}` when the field was written from such a column
+([Julia to Arrow](@ref)).
 
 | Arrow type | Julia element type |
 |:--|:--|
@@ -107,7 +108,8 @@ The label of a `Union{Nothing,T}` column is a metadata key of its own, `JULIA:nu
 the value `nothing`. Arrow.jl reads the column's nulls as `nothing`; other readers, and
 Arrow.jl before 3.1, see an ordinary nullable column. A column that can hold `nothing`
 and `missing`, or `nothing` beside values that write as a Union, writes a dense Union
-instead, which keeps the two apart.
+instead, which keeps the two apart. (A column of nothing but those two needs
+`Arrow.DictEncode`.) Map keys, which cannot be null, keep `nothing` in a dense Union too.
 
 A column whose element type is abstract (`Any`, `Real`, a `NamedTuple` with open field
 types) is written as the types its values have: one type writes as that type, and up to
@@ -193,9 +195,9 @@ Lists, maps, and structs read as typed rows, in [`Arrow.ListVector`](@ref),
 - A union value is a value of one of the children's types.
 
 `T` includes `Missing` only when the schema allows null elements, and a null list,
-struct, or map reads as `missing`. Rows stay valid after their table is gone. Copies of a
-nested column (`copy`, `DataFrame(table)`) are `Vector`s of plain rows, and the writer
-takes plain rows back: vectors, named tuples, dictionaries, and vectors of pairs.
+struct, or map reads as `missing` (or as `nothing`, see above). Rows stay valid after their
+table is gone. Copies of a nested column (`copy`, `DataFrame(table)`) are `Vector`s of plain
+rows, and the writer takes plain rows back: vectors, named tuples, dictionaries, and vectors of pairs.
 
 ```@example types
 io = IOBuffer()
@@ -215,7 +217,8 @@ column nested more than 8 levels deep therefore reads with untyped rows: lists a
 
 ## Dictionary columns
 
-A dictionary column reads as an [`Arrow.DictEncoded`](@ref) of its values' type.
+A dictionary column reads as an [`Arrow.DictEncoded`](@ref) of its values' type, or as
+a wrapper of one when its nulls read as `nothing`.
 `DataAPI.refarray`, `DataAPI.refpool`, and `DataAPI.levels` expose the encoding without
 decoding it. `levels` follows the dictionary's order. `copy(column)` gives a
 `PooledArray` when Julia equality preserves distinct categories, and a `Vector`

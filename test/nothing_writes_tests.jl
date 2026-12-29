@@ -18,7 +18,7 @@
 # `Union{Nothing,T}` columns: nullable `T` columns labelled so that their nulls
 # read as `nothing`.
 
-using Test, Arrow, Dates, Tables, UUIDs, PooledArrays, Base64, ArrowTypes
+using Test, Arrow, DataAPI, Dates, Tables, UUIDs, PooledArrays, Base64, ArrowTypes
 
 struct NothingRow
     a::Int
@@ -41,10 +41,34 @@ ArrowTypes.JuliaType(::Val{Symbol("ArrowTests.NothingBox")}) = NothingBox
 ArrowTypes.fromarrow(::Type{NothingBox}, nt::NamedTuple) = NothingBox(nt.x)
 ArrowTypes.fromarrow(::Type{NothingBox}, x) = NothingBox(x)
 
+# Counts its conversions.
+struct NothingCounted end
+const NOTHINGCONVERSIONS = Ref(0)
+ArrowTypes.ArrowType(::Type{NothingCounted}) = Int
+ArrowTypes.toarrow(::NothingCounted) = (NOTHINGCONVERSIONS[] += 1)
+# Its storage type comes from its values.
+struct NothingFlex
+    v::Vector{Int16}
+end
+ArrowTypes.ArrowType(::Type{NothingFlex}) = Tuple
+ArrowTypes.toarrow(x::NothingFlex) = Tuple(x.v)
+ArrowTypes.arrowname(::Type{NothingFlex}) = Symbol("ArrowTests.NothingFlex")
+ArrowTypes.JuliaType(::Val{Symbol("ArrowTests.NothingFlex")}, S) = NothingFlex
+ArrowTypes.fromarrow(::Type{NothingFlex}, x::Tuple) = NothingFlex(collect(x))
+
 const NAC = Arrow.AC
 
 nothingbytes(x; kw...) = (io=IOBuffer(); Arrow.write(io, x; kw...); take!(io))
 nothingtable(x; kw...) = Arrow.Table(nothingbytes(x; kw...))
+# Two tables, written one after the other to a stream.
+function nothingtwo(a, b)
+    io = IOBuffer()
+    Arrow.Writer(io) do w
+        Arrow.write(w, (; x=a))
+        Arrow.write(w, (; x=b))
+    end
+    return Arrow.Table(take!(io)).x
+end
 nothingfield(t, i=1) = getfield(t, :schema).fields[i]
 islabelled(f) =
     f.nullable && f.metadata !== nothing && ("JULIA:null" => "nothing") in f.metadata
@@ -220,6 +244,58 @@ end
     @test isequal(nothingtable(t).x, x)
 end
 
+@testset "copies own their values" begin
+    long = "a string longer than twelve bytes"
+    for x in (Union{Nothing,String}[long, nothing], PooledArray([long, nothing]))
+        bytes = nothingbytes((; x))
+        t = Arrow.Table(bytes)
+        keep = Tables.colcmp(==, Tables.col(:x), long)
+        copies = (
+            copy(t.x),
+            copy(t).x,
+            Arrow.read(bytes, Tables.columntable).x,
+            # Filtering a dictionary column keeps its pool, which views the input.
+            (x isa PooledArray ? () : (Arrow.Table(bytes; filter=keep).x,))...,
+        )
+        # Overwrite the input's string bytes.
+        for at in findall(codeunits(long), bytes)
+            bytes[at] .= UInt8('Z')
+        end
+        @test all(c -> c[1] == long, copies)
+        @test isequal(copies[1], [long, nothing])
+    end
+    @test copy(nothingtable((; x=PooledArray([long, nothing]))).x) isa PooledArray
+    c = copy(nothingtable((; x=Union{Nothing,Int}[1, nothing])).x)
+    c[1] = 5
+    @test isequal(c, [5, nothing])
+end
+
+@testset "rows of mapped types" begin
+    # Restoring a Tuple row restores its nullable maps and structs.
+    for x in Any[
+        Tuple{Int,Union{Nothing,Dict{String,Int}}}[(1, Dict("a" => 1)), (2, nothing)],
+        Tuple{Int,Union{Nothing,@NamedTuple{a::Int}}}[(1, (a=1,)), (2, nothing)],
+    ]
+        @test nothingtable((; x)).x == x
+    end
+    # The field is nullable and labelled also where the values hold no `nothing`.
+    x = Union{Nothing,NothingFlex}[NothingFlex([1, 2])]
+    t = nothingtable((; x))
+    @test islabelled(nothingfield(t))
+    @test eltype(t.x) === Union{Nothing,NothingFlex}
+    @test nothingtwo(x, [nothing])[2] === nothing
+    # A value converts once, at any depth.
+    for depth = 1:3
+        x = Union{Nothing,String,NothingCounted}[NothingCounted()]
+        for _ = 2:depth
+            x = Union{Nothing,String,typeof(x)}[x]
+        end
+        NOTHINGCONVERSIONS[] = 0
+        nothingbytes((; x))
+        @test NOTHINGCONVERSIONS[] == 1
+    end
+end
+
 @testset "dictionaries" begin
     values = Union{Nothing,String}["b", nothing, "a", "b"]
     @testset "$name" for (name, x) in [
@@ -236,12 +312,37 @@ end
         @test isequal(collect(getfield(t, :retainedpools)[1]), ["b", "a"])
         @test isequal(nothingtable(t).x, values)
         @test isequal(nothingtable((; x); batchsize=1).x, values)
+        # The column exposes its encoding, and written alone it keeps it.
+        refs, pool = DataAPI.refarray(t.x), DataAPI.refpool(t.x)
+        @test isequal([pool[r] for r in refs], values)
+        @test DataAPI.levels(t.x) == ["b", "a"]
+        for column in (t.x, copy(t.x))
+            u = nothingtable((; x=column))
+            @test nothingfield(u).type isa NAC.DictionaryType
+            @test isequal(u.x, values)
+        end
         plain = nothingtable(t; dictencode=false)
         @test nothingfield(plain).type isa NAC.Utf8Type
         @test isequal(plain.x, values)
     end
     x = Union{Nothing,UUID}[uuid4(), nothing]
     @test nothingfield(nothingtable((; x=PooledArray(x)))).type isa NAC.FixedSizeBinaryType
+    # Pools without a value.
+    for x in (Union{Nothing,UUID}[nothing], Union{Nothing,UUID}[])
+        @test isequal(nothingtable((; x=PooledArray(x))).x, x)
+        @test isequal(nothingtable((; x); dictencode=true).x, x)
+    end
+    for x in (Union{Nothing,Int}[nothing], Union{Nothing,Int}[])
+        for y in (Arrow.DictEncode(x), PooledArray(x))
+            t = nothingtable((; x=y))
+            @test isequal(t.x, x)
+            @test eltype(t.x) === Union{Nothing,Int}
+        end
+    end
+    for y in (Arrow.DictEncode, PooledArray)
+        x = Union{Nothing,Int,String}[nothing]
+        @test isequal(nothingtable((; x=y(x))).x, x)
+    end
 end
 
 @testset "later tables" begin
@@ -266,6 +367,24 @@ end
         Arrow.write(w, (; x=a))
         @test_throws ArgumentError Arrow.write(w, (; x=b))
     end
+    # Nor does a dictionary of one take the other.
+    @test_throws "nulls of the schema field are missing" nothingtwo(
+        Arrow.DictEncode([1, missing]),
+        [2, nothing],
+    )
+    @test_throws "nulls are `nothing`" nothingtwo(
+        Arrow.DictEncode([1, nothing]),
+        [2, missing],
+    )
+    @test isequal(
+        nothingtwo(Arrow.DictEncode([1, missing]), Union{Nothing,Int}[2]),
+        [1, missing, 2],
+    )
+    # A later pooled column keeps the categories it does not use.
+    pooled = view(PooledArray(Union{Nothing,String}["unused", "b", nothing]), 2:3)
+    x = nothingtwo(PooledArray(Union{Nothing,String}["a", nothing]), pooled)
+    @test isequal(x, ["a", nothing, "b", nothing])
+    @test "unused" in last(x.data.arrays).pool
     io = IOBuffer()
     w = Arrow.Writer(io)
     Arrow.write(w, (; x=[[1, nothing]]))
@@ -366,5 +485,49 @@ end
     write(path, base64decode(old))
     Arrow.append(path, (; a=Union{Nothing,Int32}[nothing, 5]))
     @test isequal(collect(Arrow.Table(read(path)).a), [1, nothing, 3, nothing, 5])
+    rm(path)
+    # Such unions inside other columns: `l=[Union{Nothing,Int32}[1, nothing], [3]]`
+    # and `s`, NamedTuples of a `Union{Nothing,Int32}`.
+    old = (
+        "//////gCAAAQAAAAAAAKAAwACgAIAAQACgAAABAAAAABAAQACAAIAAAABAAIAAAABAAAAAIAAABE" *
+        "AQAABAAAAFD+//8cAAAADAAAAAAADQAIAAAA9P3//wEAAABzAAAAAQAAAAQAAAB4/v//MAAAAAwA" *
+        "AAAAAA4AHAAAAMT+//8IAAAAAAABAAIAAAAAAAAAAQAAAAEAAABhAAAAAgAAADQAAAAEAAAAuP7/" *
+        "/yQAAAAMAAAAAAACABAAAACo/v//AAAAASAAAAABAAAAMQAAAAAAAACe/v//IAAAAJwAAAAMAAAA" *
+        "AAABAAgAAACM/v//AQAAADAAAAACAAAAPAAAAAQAAABU/v//CAAAAAwAAAAAAAAAAAAAABgAAABB" *
+        "UlJPVzpleHRlbnNpb246bWV0YWRhdGEAAAAAiP7//wgAAAAcAAAAEQAAAEp1bGlhTGFuZy5Ob3Ro" *
+        "aW5nAAAAFAAAAEFSUk9XOmV4dGVuc2lvbjpuYW1lAAAAAAAAAACM////HAAAAAwAAAAAAAwACAAA" *
+        "ADD///8BAAAAbAAAAAEAAAAEAAAAtP///zwAAAAUAAAAAAAOACQAAAAIAAwACgAEAAgAAAAIAAAA" *
+        "AAABAAIAAAAAAAAAAQAAAAQAAABpdGVtAAAAAAIAAABgAAAAFAAAABAAFAAQAAAADgAIAAAABAAQ" *
+        "AAAALAAAABQAAAAAAAIAGAAAAAgADAAIAAcACAAAAAAAAAEgAAAAAQAAADEAAAAAAAAAAAASABgA" *
+        "FAAAABIADAAAAAgABAASAAAAJAAAAKgAAAAQAAAAAAABAAwAAAAEAAQABAAAAAEAAAAwAAAAAgAA" *
+        "AEQAAAAEAAAAzP///wgAAAAMAAAAAAAAAAAAAAAYAAAAQVJST1c6ZXh0ZW5zaW9uOm1ldGFkYXRh" *
+        "AAAAAAgADAAIAAQACAAAAAgAAAAcAAAAEQAAAEp1bGlhTGFuZy5Ob3RoaW5nAAAAFAAAAEFSUk9X" *
+        "OmV4dGVuc2lvbjpuYW1lAAAAAAAAAAAAAAAA/////4gBAAAUAAAAAAAAAAwAFgAUABIADAAEAAwA" *
+        "AABIAAAAAAAAABQAAAAAAAMABAAKABgADAAIAAQACgAAABQAAADIAAAAAgAAAAAAAAAAAAAACwAA" *
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAAAAAAAEAAAAAAAAAADAAAAAAAAABgAAAAAAAAA" *
+        "DAAAAAAAAAAoAAAAAAAAAAAAAAAAAAAAKAAAAAAAAAAIAAAAAAAAADAAAAAAAAAAAAAAAAAAAAAw" *
+        "AAAAAAAAAAIAAAAAAAAAOAAAAAAAAAAIAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAQA" *
+        "AAAAAAAAAAAAAAgAAAACAAAAAAAAAAAAAAAAAAAAAwAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAQAA" *
+        "AAAAAAACAAAAAAAAAAAAAAAAAAAAAgAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAABAAAA" *
+        "AAAAAAEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAACAAAAAwAAAAAAAAABAAEAAAAAAAAAAAAA" *
+        "AAAAAQAAAAAAAAABAAAAAwAAAAABAAAAAAAAAAAAAAAAAAACAAAAAAAAAP////8AAAAA"
+    )
+    t = Arrow.Table(base64decode(old))
+    # Structs with a union inside read as name => value rows.
+    l, s = [[1, nothing], [3]], [["a" => nothing], ["a" => 2]]
+    @test only(nothingfield(t).children).type isa NAC.UnionType
+    for u in (t, nothingtable(t))
+        @test only(nothingfield(u).children).type isa NAC.UnionType
+        @test only(nothingfield(u, 2).children).type isa NAC.UnionType
+        @test samerows(u.l, l) && samerows(u.s, s)
+    end
+    write(path, base64decode(old))
+    more = (
+        l=[Union{Nothing,Int32}[nothing, 5]],
+        s=NamedTuple{(:a,),Tuple{Union{Nothing,Int32}}}[(a=nothing,)],
+    )
+    Arrow.append(path, more)
+    u = Arrow.Table(read(path))
+    @test samerows(u.l, [l; more.l]) && samerows(u.s, [s; [["a" => nothing]]])
     rm(path)
 end
