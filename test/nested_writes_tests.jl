@@ -277,6 +277,13 @@ end
     @test isequal(collect(back.l), [[1, 2], missing, Int[]])
 end
 
+@testset "a retained struct does not accept a period's internal fields" begin
+    rows = [(value=Int64(1),)]
+    io = Arrow.tobuffer((; x=rows))
+    @test_throws ArgumentError Arrow.append(io, (; x=[Day(3)]))
+    @test Arrow.Table(take!(io)).x == rows
+end
+
 @testset "a retained rewrite keeps the source's child names" begin
     child =
         AC.ArrayData(AC.IntType(64, true), 3, [AC.BufferSlice(), AC._databuffer([1, 2, 3])])

@@ -84,8 +84,12 @@ Base.@nospecializeinfer function _nativepart(
                 "(Int64[] or String[], say)",
             ),
         )
-    elseif T <: Union{DataDecimals.Decimal,Durations.Duration}
-        return _uninferred(_constructsharedpart, name, v, T)
+    elseif T <: DataDecimals.Decimal
+        return _uninferred(_constructdecimalpart, name, v, T)
+    elseif T <: Union{Durations.Duration,Dates.CompoundPeriod}
+        t = AC.IntervalType(AC.MONTH_DAY_NANO)
+        f = AC.Field(name, t; nullable=Missing <: _eltypeof(v))
+        return _uninferred(_retainedinterval, f, v, context)
     elseif T <: Durations.Timestamp
         isconcretetype(T) || throw(
             ArgumentError(
@@ -800,9 +804,11 @@ function _structpart(spec, v::AbstractVector, context)
     present = Bool[x !== missing for x in v]
     nc = count(!, present)
     _checknulls(spec, nc)
-    # Retained rows are typed NamedTuples with the field's names, or rows
-    # materialized under labels (ordered `Pair` vectors).
-    typed = R <: NamedTuple && isconcretetype(R) || !(spec isa AC.Field)
+    # Older streams wrote CompoundPeriod as a struct with a periods list.
+    # Other scalar types must not match a struct by their internal field names.
+    typed =
+        !(spec isa AC.Field) ||
+        isconcretetype(R) && R <: Union{NamedTuple,Tuple,Dates.CompoundPeriod}
     if spec isa AC.Field
         typed ? _checkrownames(spec, R) : _validateretainedstructrows(spec, v)
     end
@@ -2022,6 +2028,7 @@ _arrowtypesnativetype(T) =
         Dates.DateTime,
         Dates.Time,
         Dates.Period,
+        Dates.CompoundPeriod,
         DataDecimals.Decimal,
         Durations.Duration,
         Durations.Timestamp,
@@ -3441,40 +3448,19 @@ function _retaineddecimal(f::AC.Field, v::AbstractVector)
     return _retainedfield(f), d
 end
 
-function _retainedinterval(f::AC.Field, v::AbstractVector)
+function _retainedinterval(f::AC.Field, v::AbstractVector, context)
     t = f.type::AC.IntervalType
-    v = [x isa _IntervalValue ? _sharedintervalraw(t, x) : x for x in v]
-    present = _retainedvalidity(f, v)
-    if t.unit == AC.YEAR_MONTH
-        values = Int32[
-            x === missing ? Int32(0) :
-            x isa Int32 ? x :
-            throw(ArgumentError("column $(f.name) must contain Int32 intervals")) for
-            x in v
-        ]
-    elseif t.unit == AC.DAY_TIME
-        T = NamedTuple{(:days, :millis),Tuple{Int32,Int32}}
-        values = T[
-            x === missing ? T((0, 0)) :
-            x isa T ? x :
-            throw(ArgumentError("column $(f.name) must contain $T intervals")) for
-            x in v
-        ]
-    else
-        T = NamedTuple{(:months, :days, :nanos),Tuple{Int32,Int32,Int64}}
-        values = T[
-            x === missing ? T((0, 0, 0)) :
-            x isa T ? x :
-            throw(ArgumentError("column $(f.name) must contain $T intervals")) for
-            x in v
-        ]
+    name = _errname(context, f.name)
+    blank = _sharedintervalraw(t, zero(Durations.Duration), name)
+    function lower(x)
+        raw = _sharedintervalraw(t, x, name)
+        raw isa typeof(blank) ||
+            throw(ArgumentError("column $name must contain $(typeof(blank)) intervals"))
+        return raw
     end
-    d = AC.ArrayData(
-        t,
-        length(v),
-        [AC._bitmapbuffer(present), AC._databuffer(values)];
-        nullcount=count(!, present),
-    )
+    values, validity, nc = _nullablevalues(typeof(blank), v, blank, lower)
+    _checknulls(f, nc)
+    d = AC.ArrayData(t, length(v), [validity, AC._databuffer(values)]; nullcount=nc)
     return _retainedfield(f), d
 end
 
@@ -3739,8 +3725,6 @@ _retainedview(f::AC.Field, v::AbstractVector, ::_WriterContext) = _retainedview(
 _retainedfixedbytes(f::AC.Field, v::AbstractVector, ::_WriterContext) =
     _retainedfixedbytes(f, v)
 _retaineddecimal(f::AC.Field, v::AbstractVector, ::_WriterContext) = _retaineddecimal(f, v)
-_retainedinterval(f::AC.Field, v::AbstractVector, ::_WriterContext) =
-    _retainedinterval(f, v)
 
 "One part under a retained field: the identity check, then the type's builder."
 function _constructretainedpart(f::AC.Field, v::AbstractVector, context::_WriterContext)

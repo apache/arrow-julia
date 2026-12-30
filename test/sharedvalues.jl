@@ -15,6 +15,8 @@
 # limitations under the License.
 
 using Test, Arrow, DataDecimals, Durations, DataStrings, Tables
+import Dates
+
 @testset "Registered shared values" begin
     for D in (
         DataDecimals.Decimal32{2},
@@ -60,6 +62,26 @@ using Test, Arrow, DataDecimals, Durations, DataStrings, Tables
     io = IOBuffer()
     Arrow.write(io, table)
     @test isequal(Arrow.Table(take!(io)).x, values)
+end
+
+@testset "compound period allocations" begin
+    x = Dates.Year(1) + Dates.Day(1) + Dates.Hour(25)
+    col = fill(x, 4096)
+    io = Arrow.tobuffer((; x=col))
+    # The writer should not box the three running totals per component.
+    @test @allocations(Arrow.write(IOBuffer(), (; x=col))) < 1_000
+
+    # A Vector{Period} holds references. Its capacity and the usual scalar
+    # lifting allowance alone do not cover the nine boxed components.
+    AC = Arrow.AC
+    f = only(Arrow.readstream(take!(io)).schema.fields)
+    ctx = Arrow._ArrowTypesContext()
+    Arrow._arrowtypestarget(ctx, f)
+    ctx.budget = Arrow.AllocationBudget(
+        AC._materializedvectorbytes(Dates.Period, 9) + AC._materializedobjectbytes(152),
+    )
+    raw = (months=Int32(13), days=Int32(1), nanos=3_661_001_001_001)
+    @test_throws Arrow.AllocationLimitError Arrow._arrowtypesvalue(ctx, f, raw)
 end
 
 @testset "decimal columns write their storage directly" begin
