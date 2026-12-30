@@ -81,9 +81,11 @@ an `ArgumentError` that lists the valid ones; the Arrow 2.x keywords `alignment`
 
 ## Column types
 
-Each column's element type decides its Arrow type, at any depth: a `Vector{Date}` inside a
-list writes the type a `Date` column writes. [Type mapping](@ref) lists every type in both
-directions.
+[Type mapping](@ref) lists the Julia and Arrow types. Matrices and other non-vector
+arrays write as [fixed-shape tensors](@ref "Matrices and other arrays") only as a
+whole column, optionally under `Arrow.RunEndEncode`. Use one size and one native,
+unlabelled element type across batches and tables. Flatten nested arrays with `vec`.
+An array's own ArrowTypes mapping takes precedence at any depth.
 
 Strings must be valid UTF-8, as the format requires: a string that is not fails the write
 with an error naming its column and row. Write bytes that are not text as `Vector{UInt8}`
@@ -141,6 +143,11 @@ of `arrow.uuid` or `arrow.fixed_shape_tensor` values, so wrapping either column 
 `Arrow.DictEncode` is an error that names the column. An existing dictionary read from
 Arrow keeps its encoding unless `dictencode=false`.
 
+The first table fixes each column's encoding. Wrapping a later column in
+`Arrow.DictEncode` leaves a plain field plain. If the first table has no rows or
+only missing values, give the dictionary a value type, for example
+`Arrow.DictEncode(categorical(Union{Missing,String}[missing]))`.
+
 ```@example writing
 using PooledArrays
 
@@ -179,6 +186,29 @@ write such files with `dictdeltas=true` when Arrow 2.x readers need them. DuckDB
 A stream [`Arrow.Writer`](@ref) created with `dictreplacement=true` instead replaces each
 dictionary with the next table's own values. The schema then declares the
 DictionaryReplacement feature, which some readers (nanoarrow) refuse.
+
+## Run-end encoding
+
+[`Arrow.RunEndEncode`](@ref) marks a column to store each run of identical neighbouring
+values once, with the row it ends at. It suits sorted columns and values that change
+rarely, such as a sensor's state.
+
+```@example writing
+Arrow.write(path, (state=Arrow.RunEndEncode(["on", "on", "on", "off"]), id=1:4))
+Arrow.Table(path).state
+```
+
+Any type that writes as a plain column can be run-end encoded. Arrow compares values
+as stored. Consecutive `missing`s form one run, while `0.0` and `-0.0` form separate
+runs. Runs start over in each record batch. Run ends are `Int32`s, so a batch can
+hold at most `typemax(Int32)` rows.
+
+The marker takes precedence over `dictencode`. With an [`Arrow.Writer`](@ref), the
+first table fixes the encoding for later tables, whether or not they carry the marker.
+
+The column reads as an [`Arrow.RunEndEncoded`](@ref) column per record batch, or as a
+plain `Vector` when its values convert as they are read (`Symbol`s, `UUID`s). Rewriting
+its table keeps the encoding. PyArrow supports run-end encoding and Polars 2.2 does not.
 
 ## Write in parts
 

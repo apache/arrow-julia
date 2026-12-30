@@ -63,7 +63,7 @@ with an error naming the column.
 
 ## Julia to Arrow
 
-Each column's element type decides its Arrow type, at any depth. Values read back as the
+Each column's element type decides its Arrow type. Values read back as the
 same type unless the table says otherwise.
 
 | Julia element type | Arrow type | Reads back as |
@@ -85,10 +85,12 @@ same type unless the table says otherwise.
 | `Minute`, `Hour`, `Day`, `Week` | Duration(second), labelled | the same type |
 | `Month`, `Year` | Interval(year-month), labelled | the same type |
 | `Durations.Duration` | Interval(month-day-nano) | `Durations.Duration` |
+| `Dates.CompoundPeriod` | Interval(month-day-nano), labelled | `Dates.CompoundPeriod` (see [Compound periods](@ref)) |
 | `DataDecimals.Decimal{P,S}` | Decimal128(P, S), or Decimal256 when P > 38 | `Decimal{P,S}`, stored in `Int128` or `Int256` |
 | `PooledArray`, `CategoricalArray` | Dictionary of the pool's values; ordered if the array is | an `Arrow.DictEncoded` column |
+| [`Arrow.RunEndEncode`](@ref) | Run-end encoding of the values' type | an `Arrow.RunEndEncoded` column ([Run-end encoding](@ref)) |
 | `AbstractVector{T}` | List | `ListValue{T}` |
-| `AbstractArray{T,N}`, `N` other than 1, all one size | `arrow.fixed_shape_tensor` | `Array{T,N}` |
+| `AbstractArray{T,N}`, `N` other than 1, whole column of one size | `arrow.fixed_shape_tensor` | `Array{T,N}` |
 | `NTuple{N,T}` | FixedSizeList(N) | `NTuple{N,T}` |
 | other `Tuple`s | Struct with fields `1`, `2`, ..., labelled | the same type |
 | `NamedTuple` | Struct | `NamedTuple` |
@@ -115,6 +117,21 @@ that have the same fields are the exception: they write a dense Union. A column 
 an error, since one Arrow column has one of each (`Durations.astimezone` gives a column
 one zone). A type with no Arrow type, such as `BigInt` or an `@enum`, is an
 error that names the column; map it with [Custom types](@ref), or convert it first.
+
+## Compound periods
+
+`Dates.CompoundPeriod` uses the same interval as `Durations.Duration`, with the label
+`JuliaLang.Dates.CompoundPeriod`. Arrow.jl sums years, quarters, and months into months
+(`Int32`), weeks and days into days (`Int32`), and hours through nanoseconds into
+nanoseconds (`Int64`). Each total keeps its own sign and must fit its storage type
+after cancellation. Custom `Dates.Period` types are unsupported.
+
+Arrow.jl splits months into years and months, keeps days as days, and splits nanoseconds
+into hours and smaller units. Even 24 hours stay separate from days. For example,
+`Month(14) + Week(1)` reads as `Year(1) + Month(2) + Day(7)`. The two values compare
+equal with `==`, but `isequal` returns `false`. A quarter alongside a month is a special
+case. `Quarter(1) + Month(1)` reads as `Dates.CompoundPeriod(Month(4))`, and `Dates`
+considers those values unequal even with `==`.
 
 ## Timestamps
 
@@ -209,14 +226,13 @@ column nested more than 8 levels deep therefore reads with untyped rows: lists a
 
 ## Matrices and other arrays
 
-A column of matrices, or of arrays of any other dimension than 1, writes as the
-canonical `arrow.fixed_shape_tensor` extension, which pyarrow reads as a tensor column.
-Every array in the column must have the same size and element type, and the elements must
-have a type that writes without a label or nesting: numbers, `Bool`, strings, dates, and
-times, say. Anything else is an error that names the column. An array type with a mapping
-of its own ([Custom types](@ref)) writes as that. The elements read as they do in a column
-of their own (strings as `DataString`s). The format stores the elements in row-major
-order, so each array is copied when it is written and when it is read.
+A whole column of matrices or other non-vector arrays of one size
+writes as `arrow.fixed_shape_tensor`. Vectors keep their usual representation.
+Rows and elements may be missing. Use one native element type without an ArrowTypes
+mapping or label, such as a number, `Bool`, string, date, time, `Second`, decimal,
+or `ZonedDateTime` in one zone. Convert mapped elements such as `Symbol`s first.
+Elements read as in a column of their own. Row-major storage without a permutation
+requires a copy on write and on read.
 
 ```@example types
 io = IOBuffer()
@@ -224,11 +240,10 @@ Arrow.write(io, (image=[[1 2 3; 4 5 6], [7 8 9; 10 11 12]],))
 Arrow.Table(take!(io)).image[2]
 ```
 
-A column without an array (no rows, or only missing ones) declares arrays with every
-dimension zero, so later tables of an `Arrow.Writer` cannot add larger ones to it. Arrays
-inside lists, structs, and other nested values take their size from the first record batch,
-which must hold one of them. For arrays of
-different sizes, write `vec.(column)`, a list column, and the sizes in another column.
+The first partition or table fixes the size. With no arrays, every dimension
+is zero. For nested arrays or varying sizes, write `vec(x)` and store the size
+separately. Array types with their own [mapping](@ref "Custom types") use it at
+any depth. These restrictions apply to new columns.
 
 ## Dictionary columns
 
@@ -304,7 +319,7 @@ so some types change on the way back while the values stay equal:
 | Decimal32, Decimal64 | Decimal128 |
 | Dictionary with Int16-Int64 indices | Dictionary with the narrowest indices |
 | Ordered Dictionary | Dictionary, not ordered: a `PooledArray` has no order ([Dictionary columns](@ref) shows how to keep it) |
-| Run-end encoded | plain values |
+| Run-end encoded | plain values, unless marked with `Arrow.RunEndEncode` |
 | Sparse or dense Union | dense Union with a Null child |
 | `arrow.bool8`, `arrow.json` | Bool, Utf8 |
 | Interval(year-month or day-time) | Interval(month-day-nano) |

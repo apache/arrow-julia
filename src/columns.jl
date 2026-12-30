@@ -877,7 +877,7 @@ function _forcestrings(p::_PendingStrings)
             # `b`'s type is known at run time; see `_uninferred`.
             build! = (k, _) -> (_buildchunk!(b, k); nothing)
             _uninferred(_foreach, build!, length(b.chunks), p.ntasks)
-            c = _finishbuild(b)
+            c = _finishbuild(b)::AbstractVector
             @atomic :release p.column = c
             # The chunks hold the batches' offsets, decompressed ones included.
             empty!(b.chunks)
@@ -1687,6 +1687,9 @@ end
 # data that holds nulls a non-nullable declaration did not admit widens the
 # column, as on every other read path.
 function _vieweltype(f::AC.Field, datas, ctx::_ViewContext)
+    # A run-end column's rows are its values.
+    f.type isa AC.RunEndEncodedType &&
+        return _vieweltype(f.children[2], _childdatas(datas, 2), ctx)
     B = _viewbasetype(f, ctx, datas)
     B === Missing && return Missing
     # A union has no validity of its own: its children's types carry nulls.
@@ -2551,8 +2554,9 @@ function _tensorshape(f::AC.Field)
     f.type isa AC.FixedSizeListType || return nothing
     ext = _arrowtypesextension(f)
     (ext === nothing || ext[1] != _TENSOR_EXTENSION) && return nothing
-    length(f.children) == 1 || return nothing
-    _tensorelement(f.children[1]) || return nothing
+    (length(f.children) == 1 && !_hasarrowtypesextension(f.children[1])) || return nothing
+    child = f.children[1]
+    (_viewablelayout(child) && !_nestedvalue(child)) || return nothing
     shape = _jsonints(ext[2], "shape")
     shape === nothing && return nothing
     perm = _jsonints(ext[2], "permutation")
@@ -2577,10 +2581,6 @@ function _tensorwidth(shape)
     end
     return w
 end
-
-# Whether field `f` can hold a tensor's elements: a flat one without a label.
-_tensorelement(f::AC.Field) =
-    !_hasarrowtypesextension(f) && _viewablelayout(f) && !_nestedvalue(f)
 
 # The integers of JSON array `key` in `json`, or nothing.
 function _jsonints(json::AbstractString, key::String)
@@ -2657,7 +2657,7 @@ function _tensorrows(
 end
 
 _reversedims(a::AbstractArray) = permutedims(a, ndims(a):-1:1)
-# Julia 1.10's `permutedims` throws for these.
+# A zero-dimensional array is already in row-major order.
 _reversedims(a::AbstractArray{<:Any,0}) = a
 
 # Row-major storage: reverse the dimensions to reshape, then back.
@@ -2667,15 +2667,35 @@ function _tensorvalue(flat, shape, perm)
     return perm == Tuple(1:N) ? physical : permutedims(physical, perm)
 end
 
-# Tensor rows back to their row-major storage values, for a rewrite.
-function _tensorstorage(v::AbstractVector, (shape, perm), name)
+# Tensor rows as their row-major storage values.
+function _tensorstorage(v::AbstractVector, (shape, perm), name, item)
     N = length(shape)
     logicalshape = map(i -> shape[i], perm)
     inverse = invperm(perm)
+    # A retained timestamp builder can store an instant from a different zone.
+    # A fresh column has already checked every zone. On read, the zone is
+    # part of the element type. One visible element identifies it in either case.
+    if item isa AC.TimestampType && _timestampzone(item) !== nothing
+        for x in Iterators.flatten(skipmissing(v))
+            x === missing && continue
+            zone = if x isa Durations.ZonedTimestamp
+                Durations.zonename(typeof(x))
+            elseif _zonedwritertype(typeof(x))
+                ext = Base.get_extension(@__MODULE__, :ArrowTimeZonesExt)
+                (_uninferred(ext.zonedtype, name, (x,))::AC.TimestampType).timezone
+            end
+            zone == item.timezone || throw(
+                ArgumentError("column $name requires tensor elements in $(item.timezone)"),
+            )
+            break
+        end
+    end
     return map(v) do row
         row === missing && return missing
         row isa AbstractArray && size(row) == logicalshape ||
             throw(ArgumentError("column $name requires tensor rows of size $logicalshape"))
+        Base.has_offset_axes(row) &&
+            (row = copyto!(similar(Array{eltype(row)}, logicalshape), row))
         physical = perm == Tuple(1:N) ? row : permutedims(row, inverse)
         return vec(_reversedims(physical))
     end

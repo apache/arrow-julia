@@ -188,6 +188,65 @@ end
     end
 end
 
+@testset "Arrow.DictEncode preserves categorical levels and nullability" begin
+    for c in (
+        categorical(["b", "a", "b"]; levels=["b", "unused", "a"], ordered=true),
+        categorical(["a", missing, "b"]),
+        categorical(Union{Missing,String}["a", "b"]),
+        categorical([3, 1, 3]),
+        categorical(Real[1, 2.5]),
+        categorical(Union{Missing,Int32}[missing, 3, missing]),
+        view(categorical(["a", "b", "a"]; ordered=true), 2:3),
+        categorical(String[]),
+        categorical(Union{Missing,String}[missing, missing]),
+        categorical(Union{Missing,String}[missing]; levels=["unused"]),
+    )
+        values = DataAPI.unwrap.(c)
+        # A batch may see only missing, or no missing values at all.
+        data = bytes((x=Arrow.DictEncode(c),); batchsize=1, dictencode=false)
+        @test data == bytes((x=c,); batchsize=1)
+        t = Arrow.Table(data)
+        f = only(getfield(t, :schema).fields)
+        @test f.type isa AC.DictionaryType
+        @test f.type.ordered == isordered(c)
+        @test f.nullable == (Missing <: eltype(c))
+        @test isequal(t.x, values)
+        @test DataAPI.levels(t.x) == DataAPI.unwrap.(levels(c))
+        plain = Arrow.Table(bytes((x=c,); batchsize=1, dictencode=false))
+        @test eltype(plain.x) === eltype(t.x)
+        @test isequal(plain.x, values)
+    end
+
+    # The first empty pool fixes the type. Later empty partitions can add levels.
+    initial = (x=Arrow.DictEncode(categorical(String[])),)
+    rows = (x=Arrow.DictEncode(categorical(["a"])),)
+    extra = (x=Arrow.DictEncode(categorical(String[]; levels=["b"])),)
+    t = Arrow.Table(bytes(Tables.partitioner((initial, rows, extra))))
+    @test t.x == ["a"]
+    @test DataAPI.levels(t.x) == ["a", "b"]
+
+    # Without a level type the column can only supply nulls, not a dictionary type.
+    untyped = categorical([missing])
+    @test eltype(Arrow.Table(bytes((x=untyped,))).x) === Missing
+    nulls = (x=Arrow.DictEncode(untyped),)
+    err = @test_throws ArgumentError bytes(nulls)
+    @test occursin("cannot infer a dictionary value type", err.value.msg)
+    for first in ((x=["a"],), rows)
+        t = Arrow.Table(bytes(Tables.partitioner((first, nulls))))
+        @test isequal(t.x, ["a", missing])
+    end
+
+    # Unused levels are written too, so they must pass UTF-8 validation.
+    bad = categorical(["a"]; levels=["a", "\xff"])
+    err = @test_throws ArgumentError bytes((x=Arrow.DictEncode(bad),))
+    @test occursin("UTF-8", err.value.msg)
+
+    # Inferring the value type from the pool must not box each row.
+    many = (x=Arrow.DictEncode(categorical(repeat(["a", missing], 50_000))),)
+    bytes(many; ntasks=1)
+    @test (@allocations bytes(many; ntasks=1)) < 50_000
+end
+
 @noinline function retainedscan()
     data = bytes((x=collect(Int64, 1:100_000),); file=true)
     return Arrow.Table(data; limit=1), WeakRef(AC._storageroot(data))
@@ -357,6 +416,16 @@ end
         finally
             Arrow.release!(batches)
         end
+    end
+end
+
+# Limit the test to the affected versions because it relies on ReentrantLock internals.
+if v"1.11-" <= VERSION < v"1.13-" && Arrow.CLZ4.liblz4 isa Base.Libc.Libdl.LazyLibrary
+    @testset "concurrent first LZ4 read and write" begin
+        child = joinpath(@__DIR__, "lazy_codec_child.jl")
+        cmd = `$(Base.julia_cmd()) --startup-file=no --threads=$(Threads.nthreads())
+               --project=$(Base.active_project()) $child`
+        @test success(pipeline(cmd; stderr=stderr))
     end
 end
 

@@ -17,6 +17,7 @@
 # Writing columns of same-size arrays as `arrow.fixed_shape_tensor`.
 
 using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, ArrowTypes
+import DataDecimals
 
 # Arrays with a mapping, and with a layout, of their own.
 struct TaggedArray <: AbstractMatrix{Int}
@@ -34,7 +35,7 @@ Base.size(::FieldsArray) = (1, 2)
 Base.getindex(::FieldsArray, i::Int, j::Int) = j
 ArrowTypes.ArrowKind(::Type{FieldsArray}) = ArrowTypes.StructKind()
 
-# The storage type is inferred from the lowered values.
+@enum TensorFlag TensorOff TensorOn
 struct TensorElement
     value::Any
 end
@@ -64,7 +65,11 @@ Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
         [[1 missing; 3 4], [1 2; 3 missing]],
         [[1 missing; 3 4], missing],
         [["a" "a string of over 12 bytes"], missing],
+        [AbstractString["a" SubString("b", 1)], missing],
         [[Date(2020) Date(2021)], missing],
+        [missing, [Time(1) Time(2)]],
+        [missing, [Second(3) missing]],
+        [missing, fill(reinterpret(DataDecimals.Decimal{8,2,Int128}, Int128(123)), 1, 2)],
         [trues(2, 2), falses(2, 2)],
         [UInt8[1 2; 3 4], missing],
         Any[A, missing],
@@ -84,7 +89,9 @@ Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
         @test bytesof(t) == bytes
         @test isequal(collect(Arrow.Table(bytesof(copy(t))).x), v)
         # One row per batch: a batch of missing rows still knows the size.
-        @test isequal(collect(Arrow.Table(bytesof((; x=v); batchsize=1)).x), v)
+        batches = Arrow.Table(bytesof((; x=v); batchsize=1))
+        @test isequal(collect(batches.x), v)
+        @test isequal(Arrow.Table(bytesof(batches; batchsize=1)).x, v)
     end
 
     @testset "the field is the canonical extension, in row-major order" begin
@@ -102,6 +109,7 @@ Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
         # element type and rank are already declared.
         x = AbstractMatrix{Int}[TensorMatrix{i}() for i = 1:9]
         @test Arrow.Table(bytesof((; x))).x == x
+        @test Arrow.Table(bytesof((x=Any[x...],); batchsize=1)).x == x
     end
 
     @testset "columns without an array declare the size zero" begin
@@ -112,8 +120,22 @@ Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
     end
 
     @testset "nested arrays" begin
-        for v in ([[A, 2A], [3A]], [(a=1, m=A), missing, (a=2, m=2A)])
-            @test isequal(collect(Arrow.Table(bytesof((; x=v))).x), v)
+        for v in (
+                [[A, 2A], [3A]],
+                [(a=1, m=A), missing, (a=2, m=2A)],
+                [(A, "x")],
+                [(A, A)],
+                [(m=A, tag=:a)],
+                [Dict(A => 1)],
+                [Dict(1 => A)],
+                Union{Matrix{Union{Missing,Int}},String}[[missing 5], "x"],
+                Arrow.DictEncode([(m=[missing 5],)]),
+            ),
+            batchsize in (1, 3)
+
+            err = @test_throws ArgumentError bytesof((x=v,); batchsize)
+            @test occursin("column x (child ", err.value.msg)
+            @test occursin("vec(x)", err.value.msg)
         end
     end
 
@@ -124,27 +146,41 @@ Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
         end
         @test Arrow.Table(bytesof((; x=[AbstractMatrix{Int}[tags...]]))).x == [["a", "b"]]
         @test Arrow.Table(bytesof((; x=[FieldsArray(1, 2)]))).x == [(a=1, b=2)]
+        row = (m=FieldsArray(100, 200),)
+        @test only(Arrow.Table(bytesof((x=[row],))).x).m == (a=100, b=200)
         mapped = Arrow.Table(bytesof((x=AbstractMatrix{Int}[tags...],); dictencode=true))
         @test mapped.x isa Arrow.DictEncoded
         @test mapped.x == ["a", "b"]
     end
 
-    @testset "the element mapping must produce a flat field" begin
+    @testset "convert mapped elements first" begin
         x = [missing, fill(TensorElement(42), 1, 2)]
-        for batchsize in (1, 2)
-            t = Arrow.Table(bytesof((; x); batchsize))
-            @test isequal(t.x, [missing, [42 42]])
+        for v in (
+                x,
+                reverse(x),
+                [[TensorElement(1) TensorElement(missing)]],
+                [
+                    fill(TensorElement(2), 1, 2),
+                    missing,
+                    [TensorElement(1) TensorElement(missing)],
+                ],
+                [missing, fill(TensorElement(missing), 1, 2)],
+                [missing, [TensorElement(Int8(1)) TensorElement(Int16(2))]],
+                [Union{Int,TensorElement}[1 TensorElement(2)]],
+                [[TensorOn TensorOff]],
+                [Union{TensorElement,AbstractString}["a" "b"]],
+            ),
+            mark in (identity, Arrow.RunEndEncode),
+            batchsize in (1, 2, 3)
+
+            err = @test_throws ArgumentError bytesof((x=mark(v),); batchsize)
+            @test occursin("column x", err.value.msg) &&
+                  occursin("convert the elements", err.value.msg)
         end
         nested = fill(TensorElement([1, 2]), 1, 2)
         @test_throws "column x holds Matrix{TensorElement}" bytesof((x=[nested],))
         mixed = [TensorElement(1) TensorElement([2])]
         @test_throws "column x holds Matrix{TensorElement}" bytesof((x=[mixed],))
-        promoted = [TensorElement(Int8(1)) TensorElement(Int16(2))]
-        for batchsize in (1, 2)
-            t = Arrow.Table(bytesof((x=[missing, promoted],); batchsize))
-            @test t.x[2] isa Matrix{Int16}
-            @test isequal(t.x, [missing, [1 2]])
-        end
     end
 
     @testset "arrays are not dictionary-encoded" begin
@@ -194,13 +230,30 @@ Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
             Arrow.write(w, (; x=Union{Missing,Matrix{Any}}[missing]))
         end
         @test isequal(Arrow.Table(take!(io)).x, [A, missing])
-        for wrap in (identity, x -> [x])
-            Arrow.Writer(IOBuffer()) do w
-                Arrow.write(w, (x=wrap([["a" "b"]]),))
+        @test_throws "column x" bytesof((x=[[["a" "b"]]],))
+        for mark in (identity, Arrow.RunEndEncode), batchsize in (1, 3)
+            Arrow.Writer(IOBuffer(); batchsize) do w
+                Arrow.write(w, (x=mark([["a" "b"]]),))
                 for m in ([:c :d], Any[:c :d], Any[:c "d"])
-                    @test_throws "column x" Arrow.write(w, (x=wrap([m]),))
+                    @test_throws "column x" Arrow.write(w, (x=[m],))
+                    @test_throws "column x" Arrow.write(w, (x=[[m]],))
                 end
             end
+            Arrow.Writer(IOBuffer(); batchsize) do w
+                Arrow.write(w, (x=mark([[1 2]]),))
+                for m in (
+                    FieldsArray(100, 200),
+                    TaggedArray("tag"),
+                    fill(TensorElement(5), 1, 2),
+                )
+                    @test_throws "column x" Arrow.write(w, (x=[m],))
+                    @test_throws "column x" Arrow.write(w, (x=Any[missing, m],))
+                end
+            end
+            parts = Tables.partitioner(((x=mark(Any[missing, A]),), (x=[2A],)))
+            t = Arrow.Table(bytesof(parts; batchsize))
+            @test isequal(t.x, [missing, A, 2A])
+            @test isequal(Arrow.Table(bytesof(t)).x, t.x)
         end
     end
 
@@ -235,5 +288,38 @@ Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
             T = Base.nonmissingtype(eltype(v))
             @test_throws "column x holds $T values" bytesof((; x=v))
         end
+    end
+
+    @testset "run-end encoded" begin
+        for x in (
+            [missing, missing, [1 2; 3 4], [1 2; 3 4], [5 6; 7 8]],
+            Union{Missing,Array{String,0}}[missing, fill("a"), fill("a"), missing],
+            [missing, [1 missing], [missing 5]],
+            Matrix{Int}[],
+        )
+            for kw in ((;), (; batchsize=1), (; batchsize=2, dictencode=true))
+                b = bytesof((; x=Arrow.RunEndEncode(x)); kw...)
+                for bytes in (b, bytesof(Arrow.Table(b)))
+                    f = fieldof(bytes)
+                    @test f.type isa AC.RunEndEncodedType
+                    @test isequal(collect(Arrow.Table(bytes).x), x)
+                end
+            end
+        end
+        # Runs of a column read in several batches, rewritten as one.
+        x = [missing, missing, [1 2], missing, missing]
+        t = Arrow.Table(bytesof((; x); batchsize=4))
+        for v in (t.x, Arrow.Table(bytesof((; x=Arrow.RunEndEncode(x)); batchsize=4)).x)
+            @test isequal(Arrow.Table(bytesof((; x=Arrow.RunEndEncode(v)))).x, x)
+        end
+        # Equal arrays are one run, and later tables follow the schema.
+        io = IOBuffer()
+        Arrow.Writer(io; file=false) do w
+            Arrow.write(w, (; x=Arrow.RunEndEncode([[1 2], [1 2], [3 4]])))
+            Arrow.write(w, (; x=[[5 6], [5 6]]))
+            Arrow.write(w, (; x=[missing]))
+        end
+        t = Arrow.Table(take!(io))
+        @test isequal(collect(t.x), [[1 2], [1 2], [3 4], [5 6], [5 6], missing])
     end
 end

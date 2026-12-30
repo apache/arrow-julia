@@ -33,8 +33,23 @@ import DataDecimals, Durations
 using DataStrings: StringVector, StringPayload, BytesVector, DataBytes
 include(joinpath(@__DIR__, "support", "mapped.jl"))
 
+struct _HiddenType end
+Base.show(::IO, ::Type{_HiddenType}) = error("rendered an off-screen type")
+struct _MultilineType end
+Base.show(io::IO, ::MIME"text/plain", ::Type{_MultilineType}) = println(io, "details")
+
+# An openable source whose do-block checks the producer's exit status.
+struct _CommandSource
+    cmd::Cmd
+end
+Base.open(s::_CommandSource, mode::AbstractString) = open(s.cmd, mode)
+Base.open(f::Function, s::_CommandSource, mode::AbstractString) = open(f, s.cmd, mode)
+
 struct _InterruptingPeriod <: Dates.Period end
 struct _OutOfMemoryPeriod <: Dates.Period end
+struct _CustomPeriod <: Dates.Period
+    value::Int64
+end
 struct _InterruptingInteger <: Integer end
 struct _ScanHookInteger <: Integer end
 Base.Int64(::_InterruptingInteger) = throw(InterruptException())
@@ -312,6 +327,76 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         @test_throws ArgumentError Tables.rows(Arrow.Stream(bytes))
         @test_throws ArgumentError Tables.columntable(Arrow.Stream(bytes))
         @test_throws ArgumentError Tables.rowtable(Arrow.Stream(bytes))
+    end
+
+    Sys.iswindows() || @testset "named pipe paths" begin
+        mktempdir() do dir
+            path = joinpath(dir, "pipe")
+            data = joinpath(dir, "data")
+            run(`mkfifo $path`)
+            # Both ends block on open. The complete input fits in the pipe.
+            function frompipe(read; kwargs...)
+                return open(`sh -c 'exec cat "$1" > "$2"' sh $data $path`) do _
+                    read(path; kwargs...)
+                end
+            end
+            for file in (true, false)
+                Arrow.write(data, (x=[1, 2, 3, 4],); file, batchsize=2)
+                for mmap in (false, true)
+                    @test frompipe(Arrow.Table; mmap).x == [1, 2, 3, 4]
+                    s = frompipe(Arrow.Stream; mmap)
+                    batch, state = iterate(s)
+                    @test batch.x == [1, 2]
+                    if file
+                        @test s[2].x == [3, 4]
+                    else
+                        # The second batch is still unread on the pipe.
+                        io = s.src.messages.io
+                        @test isfifo(stat(io)) && !eof(io)
+                        @test_throws ArgumentError iterate(s)
+                        @test only(Iterators.rest(s, state)).x == [3, 4]
+                        @test !isopen(io)
+                        @test batch.x == [1, 2]
+                        @test_throws ArgumentError iterate(s)
+                    end
+                end
+            end
+
+            # macOS reports the bytes waiting in an anonymous pipe as its size.
+            if Sys.isapple()
+                open(`cat $data`) do writer
+                    wait(writer)
+                    fd = reinterpret(Cint, Base._fd(writer.out))
+                    s = Arrow.Stream("/dev/fd/$fd")
+                    @test [b.x for b in s] == [[1, 2], [3, 4]]
+                end
+            end
+            for limit in (0, 1)
+                s = frompipe(Arrow.Stream; limit)
+                limit == 1 && @test first(s).x == [1]
+                @test !isopen(s.src.messages.io)
+            end
+            for target in (identity, first)
+                s = frompipe(Arrow.Stream)
+                Arrow.release!(target(s))
+                @test !isopen(s.src.messages.io)
+                @test_throws InvalidStateException iterate(s)
+            end
+            s = frompipe(Arrow.Stream; select=[:x => String])
+            @test_throws MethodError first(s)
+            @test !isopen(s.src.messages.io)
+            open(data) do io
+                s = Arrow.Stream(io)
+                collect(s)
+                Arrow.release!(s)
+                @test isopen(io)
+            end
+            failed = `sh -c 'cat "$1"; exit 1' sh $data`
+            @test_throws ProcessFailedException Arrow.Stream(_CommandSource(failed))
+            for read in (Arrow.Table, Arrow.Stream)
+                @test_throws ArgumentError read(dir)
+            end
+        end
     end
 
     @testset "a stream-format Stream reads one batch at a time" begin
@@ -655,6 +740,62 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         @test Tables.columnnames(s) == [:a, :b]
         @test_throws ArgumentError DataAPI.nrow(s)
         @test first(s).b == tbl.b
+    end
+
+    @testset "displaying nested column types" begin
+        limited(x, width, height=24) = sprint(
+            show,
+            MIME"text/plain"(),
+            x;
+            context=(:limit => true, :displaysize => (height, width)),
+        )
+        ints = Int64[1, 2]
+        rows = [(x=i, y=[(z=i,)]) for i in ints]
+        bytes = take!(Arrow.tobuffer((a=ints, bb=[1.5, missing], größe=rows)))
+        schema = """
+        schema:
+         :a      Int64
+         :bb     Union{Missing, Float64}
+         :größe  @NamedTuple{x::Int64, y::Arrow.ListValue{@NamedTuple{z::Int64}}}"""
+        t = Arrow.Table(bytes)
+        @test repr(t) == "Arrow.Table with 2 rows, 3 columns, and " * schema
+        for x in (t, Arrow.Stream(bytes))
+            @test endswith(repr("text/plain", x), schema)
+            @test limited(x, 80) == repr(x)
+            @test endswith(limited(x, 40), " :größe  @NamedTuple{x::Int64, y::Arrow…")
+        end
+
+        table(names, cols) =
+            Arrow.Table(names, cols, nothing, nothing, Arrow.AC.ReleaseCell(), 0)
+        # Each type fits on one line. Limited output omits alias expansions.
+        t = table([:a, :b], AbstractVector[_MultilineType[], Vector{Int64}[]])
+        firstrow = " :a  $(repr(_MultilineType))\n"
+        @test occursin(firstrow, repr(t))
+        @test endswith(limited(t, 80), firstrow * " :b  Vector{Int64}")
+
+        # Neither a hidden column nor a field beyond the right edge is rendered.
+        T = NamedTuple{(Symbol("界"^20),),Tuple{_HiddenType}}
+        cols = AbstractVector[NTuple{40,Int64}[], _HiddenType[], _HiddenType[], T[]]
+        t = table([:a, :hidden, :other, :b], cols)
+        for width in (30, 31)
+            @test endswith(
+                limited(t, width, 7),
+                " :a  NTuple{40, Int64}\n ⋮\n :b  @NamedTuple{" * "界"^6 * "…",
+            )
+        end
+    end
+
+    @testset "column access infers a vector" begin
+        for (f, K) in (
+            (Tables.getcolumn, Symbol),
+            (Tables.getcolumn, Int),
+            (getproperty, Symbol),
+            (getindex, Symbol),
+            (getindex, Int),
+            (getindex, String),
+        )
+            @test only(Base.return_types(f, (Arrow.Table, K))) === AbstractVector
+        end
     end
 
     @testset "Stream batches take the read keywords" begin
@@ -2959,6 +3100,105 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         ))
     end
 
+    @testset "compound periods" begin
+        CP = Dates.CompoundPeriod
+        D = Durations.Duration
+        rt(t) = Arrow.Table(Arrow.tobuffer(t))
+        x = Month(14) + Week(1)
+        y = Month(-13) + Day(1) + Nanosecond(-90_061_002_003_004)
+        periods = [x, y, CP(), CP(Second(1)), Quarter(1) + Day(1), Day(1) - Hour(1)]
+        for col in (
+            periods,
+            [periods; missing],
+            Any[x, y],
+            CP[],
+            Union{Missing,CP}[missing],
+            view(periods, 2:4),
+            Arrow.DictEncode(periods),
+        )
+            t = rt((; x=col))
+            f = only(getfield(t, :schema).fields)
+            @test Arrow._fieldmetavalue(f, "ARROW:extension:name") ==
+                  "JuliaLang.Dates.CompoundPeriod"
+            for back in (t, rt(t))
+                @test Base.nonmissingtype(eltype(back.x)) === CP
+                @test ismissing.(back.x) == ismissing.(col)
+                @test collect(skipmissing(back.x)) == collect(skipmissing(col))
+            end
+        end
+        t = rt((; x=periods))
+        @test !isequal(t.x[1], x)
+        @test Dates.periods(t.x[1]) == Period[Year(1), Month(2), Day(7)]
+        @test Dates.periods(t.x[2]) == Period[
+            Year(-1),
+            Month(-1),
+            Day(1),
+            Hour(-25),
+            Minute(-1),
+            Second(-1),
+            Millisecond(-2),
+            Microsecond(-3),
+            Nanosecond(-4),
+        ]
+        # Check the stored components themselves. Dates considers 24 hours equal to a day.
+        values = [
+            CP(Day(1)),
+            CP(Hour(24)),
+            Day(1) - Hour(1),
+            Year(-1) + Quarter(1) + Month(2) + Week(2) - Day(3),
+            Month(typemax(Int32)) + Day(typemin(Int32)) + Nanosecond(typemax(Int64)),
+            Month(typemin(Int32)) + Day(typemax(Int32)) + Nanosecond(typemin(Int64)),
+        ]
+        for tbl in ((; x=values), rt((; x=values)))
+            ipc = Arrow.readstream(take!(Arrow.tobuffer(tbl)))
+            f = only(ipc.schema.fields)
+            @test f.type == Arrow.AC.IntervalType(Arrow.AC.MONTH_DAY_NANO)
+            raw = Arrow.AC.materialize(f, only(only(ipc.batches).columns))
+            @test [D(r.months, r.days, r.nanos) for r in raw] == D.(values)
+        end
+        for bad in (
+            Year(1) + Month(typemax(Int32)),
+            Week(-1) + Day(typemin(Int32)),
+            Hour(1) + Nanosecond(typemax(Int64)),
+            Hour(typemax(Int64)) + Day(1),
+        )
+            @test_throws r"column span .*does not fit an Arrow interval" Arrow.tobuffer((;
+                span=[bad]
+            ))
+        end
+        @test_throws r"column span .*_CustomPeriod" Arrow.tobuffer((;
+            span=[CP(_CustomPeriod(1))]
+        ))
+        @test_throws r"column span .*does not fit" Arrow.tobuffer((;
+            span=[[Year(1) + Month(typemax(Int32))]]
+        ))
+        # Only the totals need to fit.
+        @test rt((; x=[Hour(2_562_048) - Minute(60)])).x == [CP(Hour(2_562_047))]
+        large = Microsecond(typemax(Int64)) - Millisecond(typemax(Int64) ÷ 1000)
+        @test rt((; x=[large])).x == [CP(Microsecond(807))]
+        # Dates keeps quarters apart from months when it compares.
+        @test rt((; x=[Quarter(1) + Month(1)])).x == [CP(Month(4))]
+        for col in ([(x, 1)], Union{CP,D}[x, D(x)])
+            @test rt(rt((; x=col))).x == col
+        end
+        io = IOBuffer()
+        Arrow.Writer(io) do w
+            Arrow.write(w, (; x=[y]))
+            Arrow.write(w, (; x=[x, x]))
+        end
+        bytes = take!(io)
+        opts = (; filter=Tables.colcmp(==, Arrow.col(:x), x), limit=1, select=(:x => D,))
+        @test Arrow.Table(bytes; opts...).x == [D(x)]
+        @test [v for batch in Arrow.Stream(bytes; opts...) for v in batch.x] == [D(x)]
+
+        # A stream with a reflected CompoundPeriod keeps its struct and list of periods.
+        io = Arrow.tobuffer((; x=[(; periods=Dates.periods(x))]))
+        Arrow.append(io, (; x=[x, CP()]))
+        @test_throws ArgumentError Arrow.append(io, (; x=[y]))
+        rows = Arrow.Table(take!(io)).x
+        @test [last(only(row)) for row in rows] == [Dates.periods(x), Dates.periods(x), Period[]]
+    end
+
     @testset "canonical extension reads" begin
         AC = Arrow.AC
         ext(name) = ["ARROW:extension:name" => name, "ARROW:extension:metadata" => ""]
@@ -2986,6 +3226,18 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         t = @test_logs (:warn, r"unsupported ARROW:extension:name") onecolumn(f, du8)
         @test t.x == [0x00, 0xfe]
         @test Arrow.Table(take!(Arrow.write(IOBuffer(), t))).x == [0x00, 0xfe]
+        # A compound period label on a year-month interval leaves the storage intact.
+        unit = AC.IntervalType(AC.YEAR_MONTH)
+        f = AC.Field(
+            "x",
+            unit;
+            nullable=false,
+            metadata=ext("JuliaLang.Dates.CompoundPeriod"),
+        )
+        d = AC.ArrayData(unit, 1, [AC.BufferSlice(), AC._databuffer(Int32[14])])
+        t = @test_logs (:warn, r"unsupported ARROW:extension:name") onecolumn(f, d)
+        @test t.x == [Durations.Duration(14, 0, 0)]
+        @test Arrow.Table(Arrow.tobuffer(t)).x == t.x
         _, ds = AC.fromjulia("x", ["{\"a\": 1}", "[]"])
         for name in ("arrow.json", "arrow.opaque")
             f = AC.Field("x", AC.Utf8Type(false); nullable=false, metadata=ext(name))

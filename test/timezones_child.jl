@@ -26,6 +26,16 @@ import Durations
 using Durations: ZonedTimestamp
 const AC = Arrow.ArrowCore
 
+struct Stamp
+    at::ZonedDateTime
+end
+struct AnyStamp
+    at::ZonedDateTime
+end
+Arrow.ArrowTypes.ArrowType(::Type{Stamp}) = ZonedDateTime
+Arrow.ArrowTypes.ArrowType(::Type{AnyStamp}) = Any
+Arrow.ArrowTypes.toarrow(x::Union{Stamp,AnyStamp}) = x.at
+
 # One single-column file-format buffer with a timestamp descriptor built
 # directly, exercising the read side independently of the fresh writer.
 function tzfile(unit, tz, values::Vector{Int64}; validity=nothing)
@@ -87,13 +97,50 @@ end
 
         # A missing tensor cannot supply the zone, even as the entire first batch.
         for batchsize in (1, 2)
-            Arrow.write(io, (ts=[missing, reshape(zs, 1, 2)],); batchsize)
-            tensors = Arrow.Table(take!(io)).ts
-            @test eltype(tensors) == Union{Missing,Matrix{Dnv}}
-            @test isequal(tensors, [missing, reshape(zs, 1, 2)])
-            @test_throws "column ts holds ZonedDateTime" Arrow.write(
+            ts = [missing, reshape(zs, 1, 2)]
+            nullable = [Union{Missing,ZonedDateTime}[missing missing], [zs[1] missing]]
+            for mark in (identity, Arrow.RunEndEncode)
+                Arrow.write(io, (ts=mark(ts),); batchsize)
+                tensors = Arrow.Table(take!(io)).ts
+                @test eltype(tensors) == Union{Missing,Matrix{Dnv}}
+                @test isequal(tensors, ts)
+                Arrow.Writer(io; batchsize) do w
+                    Arrow.write(w, (ts=mark(nullable),))
+                    Arrow.write(w, (ts=ts,))
+                    @test_throws "column ts" Arrow.write(w, (ts=[fill(mixed[2], 1, 2)],))
+                end
+                table = Arrow.Table(take!(io))
+                for t in (table, Arrow.Table(take!(Arrow.write(io, table; batchsize))))
+                    @test eltype(t.ts) == Union{Missing,Matrix{Union{Missing,Dnv}}}
+                    @test isequal(t.ts, vcat(nullable, ts))
+                end
+                for S in (Stamp, AnyStamp)
+                    @test_throws "convert the elements" Arrow.write(
+                        IOBuffer(),
+                        (ts=mark([missing, map(S, ts[2])]),);
+                        batchsize,
+                    )
+                end
+            end
+            for S in (identity, Stamp, AnyStamp)
+                msg =
+                    S === identity ? "column ts holds ZonedDateTime" :
+                    "convert the elements"
+                @test_throws msg Arrow.write(
+                    IOBuffer(),
+                    (ts=[fill(S(z), 1, 1) for z in mixed],);
+                    batchsize,
+                )
+            end
+            both = Union{Stamp,ZonedDateTime}[Stamp(zs[1]) zs[2]]
+            @test_throws "convert the elements" Arrow.write(
                 IOBuffer(),
-                (ts=[fill(z, 1, 1) for z in mixed],);
+                (ts=[both],);
+                batchsize,
+            )
+            @test_throws "column ts (child m)" Arrow.write(
+                IOBuffer(),
+                (ts=[(m=m,) for m in nullable],);
                 batchsize,
             )
         end

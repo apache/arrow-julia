@@ -43,6 +43,7 @@ include("eager_source_tests.jl")
 
 # Read-side column construction for flat layouts.
 include("columns_tests.jl")
+include("runend_writes_tests.jl")
 include("tensor_writes_tests.jl")
 include("limits_tests.jl")
 
