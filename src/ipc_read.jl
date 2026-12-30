@@ -929,6 +929,17 @@ const CODEC_NONE = Int8(-1)
 const CODEC_LZ4_FRAME = Int8(0)   # Meta.CompressionType.LZ4_FRAME
 const CODEC_ZSTD = Int8(1)        # Meta.CompressionType.ZSTD
 
+# On Julia 1.11 and 1.12, a waiter in dlopen can return its stale null handle
+# (JuliaLang/julia#60381). Finish the load before the first ccall, which then
+# reads the published handle. Calling dlopen on every buffer would box it.
+function _load_lz4()
+    @static if v"1.11-" <= VERSION < v"1.13-" && CLZ4.liblz4 isa Base.Libc.Libdl.LazyLibrary
+        lib = CLZ4.liblz4
+        (@atomic :acquire lib.handle) == C_NULL && Base.Libc.Libdl.dlopen(lib)
+    end
+    return nothing
+end
+
 mutable struct DecodeState
     lz4::Ptr{CLZ4.LZ4F_dctx}
     zstd::Ptr{ZSTD.ZSTD_DCtx}
@@ -940,6 +951,7 @@ DecodeState(budget::AllocationBudget) =
 
 function _lz4ctx!(state::DecodeState)
     state.lz4 != C_NULL && return state.lz4
+    _load_lz4()
     slot = Ref{Ptr{CLZ4.LZ4F_dctx}}(C_NULL)
     CLZ4.LZ4F_createDecompressionContext(slot, CLZ4.LZ4F_getVersion())
     state.lz4 = slot[]

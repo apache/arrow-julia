@@ -90,6 +90,7 @@ same type unless the table says otherwise.
 | `Minute`, `Hour`, `Day`, `Week` | Duration(second), labelled | the same type |
 | `Month`, `Year` | Interval(year-month), labelled | the same type |
 | `Durations.Duration` | Interval(month-day-nano) | `Durations.Duration` |
+| `Dates.CompoundPeriod` | Interval(month-day-nano), labelled | `Dates.CompoundPeriod` (see [Compound periods](@ref)) |
 | `DataDecimals.Decimal{P,S}` | Decimal128(P, S), or Decimal256 when P > 38 | `Decimal{P,S}`, stored in `Int128` or `Int256` |
 | `PooledArray`, `CategoricalArray` | Dictionary of the pool's values; ordered if the array is | an `Arrow.DictEncoded` column |
 | `AbstractVector{T}` | List | `ListValue{T}` |
@@ -119,6 +120,21 @@ that have the same fields are the exception: they write a dense Union. A column 
 an error, since one Arrow column has one of each (`Durations.astimezone` gives a column
 one zone). A type with no Arrow type, such as `BigInt`, an `@enum`, or a `Matrix`, is an
 error that names the column; map it with [Custom types](@ref), or convert it first.
+
+## Compound periods
+
+`Dates.CompoundPeriod` uses the same interval as `Durations.Duration`, with the label
+`JuliaLang.Dates.CompoundPeriod`. Arrow.jl sums years, quarters, and months into months
+(`Int32`), weeks and days into days (`Int32`), and hours through nanoseconds into
+nanoseconds (`Int64`). Each total keeps its own sign and must fit its storage type
+after cancellation. Custom `Dates.Period` types are unsupported.
+
+Arrow.jl splits months into years and months, keeps days as days, and splits nanoseconds
+into hours and smaller units. Even 24 hours stay separate from days. For example,
+`Month(14) + Week(1)` reads as `Year(1) + Month(2) + Day(7)`. The two values compare
+equal with `==`, but `isequal` returns `false`. A quarter alongside a month is a special
+case. `Quarter(1) + Month(1)` reads as `Dates.CompoundPeriod(Month(4))`, and `Dates`
+considers those values unequal even with `==`.
 
 ## Timestamps
 
