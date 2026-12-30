@@ -507,8 +507,9 @@ getmetadata(::Any) = nothing
 
 End a read: the table refuses further column access, and a stream refuses
 further iteration. Every `Table` a `Stream` yields shares its source, so
-releasing either one releases both. Columns taken before the release remain
-usable and keep the memory they read: a memory-mapped file is unmapped once
+releasing either one releases both. This closes a pipe opened by path. An
+`IO` passed in stays open. Columns taken before the release remain usable
+and keep their memory. A memory-mapped file is unmapped once
 the table and all of its columns are garbage collected. Idempotent.
 """
 AC.release!(t::Table) = AC.release!(getfield(t, :closed))
@@ -1681,30 +1682,30 @@ function _openregion(src::Union{IPCStream,ArrowFile}; budget, kwargs...)
     bytes = AC.slicebytes(AC.BufferSlice(src.region, 0, src.region.len))
     return heapregion(bytes), false
 end
+# The source's do-block can check the read, e.g. a command's exit status.
 function _openregion(source; kwargs...)
     _openable(source, "r") || _unreadable(source)
     return open(source, "r") do io
-        if io isa IOStream
-            size = _regularsize(io, source)
-            size === nothing || return _fileregion(io, source, size; kwargs...)
-        end
-        return _openregion(io; kwargs...)
+        io isa IOStream ? _fileregion(io, source; kwargs...) : _openregion(io; kwargs...)
     end
 end
 
-# Only trust the size of a regular file. Pipes can report the bytes waiting
-# in them, and generated files such as those in /proc can report zero.
-function _regularsize(io::IOStream, label)
+function _fileregion(io::IOStream, label; mmap::Bool, budget, pipe=nothing)
     st = stat(io)
     isdir(st) && throw(ArgumentError("$label is a directory, not an Arrow file"))
-    isfile(st) && !iszero(st.size) || return nothing
+    # Pipes can report the bytes waiting, and generated files can report zero.
+    if !isfile(st) || iszero(st.size)
+        pipe === nothing && return _openregion(io; budget)
+        # Stream keeps its own descriptor after the source's do-block closes io.
+        fd = Libc.dup(Base.RawFD(Base.fd(io)))
+        Base.systemerror("dup", fd == Base.RawFD(-1))
+        pipe[] = Base.fdio(reinterpret(Cint, fd), true)
+        return nothing
+    end
     reported = st.size
     (reported isa Integer && 0 <= reported <= typemax(Int)) ||
         throw(AC.ValidationError("source file length is not addressable"))
-    return Int(reported)
-end
-
-function _fileregion(io::IOStream, label, size::Int; mmap::Bool, budget)
+    size = Int(reported)
     # Columns can outlive release!, so the mapping lives until GC.
     mmap && return AC._mmapregion(io, label; eager=false), true
     _chargevector!(budget, UInt8, size, "source file read")
@@ -2058,12 +2059,11 @@ function Stream(
     _checkstringtype(stringtype)
     ntasks = _checkntasks(ntasks)
     budget = _sourcebudget(source, readlimits)
-    src = _openstream(source; mmap=mmap, limits=readlimits, budget=budget)
-    # A path can leave an IOStream open for later batches. A caller's IO is borrowed.
-    pipe = if !(source isa IO) && src isa _StreamReader{_IOMessages{IOStream}}
-        src.messages.io
-    end
+    # Only a pipe opened by path belongs to the stream. A caller's IO is borrowed.
+    owned = Ref{Union{Nothing,IOStream}}(nothing)
     try
+        src = _openstream(source; mmap, limits=readlimits, budget, pipe=owned)
+        pipe = owned[]
         fields = _batchfields(src)
         # A scan that does not fit the schema fails here, not at the first batch.
         scan === nothing || (scan = _requestedscan(scan, _fieldnamesymbols(fields)))
@@ -2071,11 +2071,11 @@ function Stream(
         b = plan.bound
         mask =
             _fieldmask(vcat(Int[c.index for c in b.columns], b.filtercols), length(fields))
-        closed = if pipe === nothing
-            AC.ReleaseCell()
-        else
-            scan !== nothing && scan.limit == 0 && close(pipe)
+        closed = if pipe !== nothing && src isa _StreamReader && b.limit != 0
             AC.ReleaseCell(@cfunction(_releasepipe, Cvoid, (Ptr{Cvoid},)), pipe)
+        else
+            pipe === nothing || close(pipe)
+            AC.ReleaseCell()
         end
         return Stream(
             src,
@@ -2090,7 +2090,7 @@ function Stream(
             mask,
         )
     catch
-        pipe === nothing || close(pipe)
+        owned[] === nothing || close(owned[])
         rethrow()
     end
 end
@@ -2100,39 +2100,10 @@ Stream(::AbstractVector{UInt8}, ::Integer, ::Any=nothing; kwargs...) =
 
 AC.release!(s::Stream) = AC.release!(getfield(s, :closed))
 
-# Only a stream-format pipe needs the descriptor after opening.
-function _openstream(source; mmap::Bool, limits::Limits, budget)
-    _openable(source, "r") || _unreadable(source)
-    io = open(source, "r")
-    keepopen = false
-    region, mapped = try
-        if io isa IOStream
-            size = _regularsize(io, source)
-            if size === nothing
-                src = _openstream(io; limits, budget)
-                keepopen = src isa _StreamReader
-                return src
-            end
-            _fileregion(io, source, size; mmap, budget)
-        else
-            _openregion(io; budget)
-        end
-    finally
-        keepopen || close(io)
-    end
-    return _openstream(region, mapped, limits, budget)
-end
-# Read a command through open(f, cmd, "r") so Julia checks its exit status.
-function _openstream(
-    source::Union{Vector{UInt8},IPCStream,ArrowFile,Base.AbstractCmd};
-    limits::Limits,
-    budget,
-    kwargs...,
-)
-    region, mapped = _openregion(source; budget, kwargs...)
-    return _openstream(region, mapped, limits, budget)
-end
-function _openstream(region::OwnerRegion, mapped::Bool, limits::Limits, budget)
+function _openstream(source; mmap::Bool, limits::Limits, budget, pipe)
+    input = _openregion(source; mmap, budget, pipe)
+    input === nothing && return _openstream(pipe[]::IOStream; limits, budget)
+    region, mapped = input
     _boundbudget!(budget, limits, region.len)
     _isfileregion(region) || return _StreamReader(_RegionMessages(region), limits)
     return _unmaponerror(() -> _readfile(region, limits, budget), region, mapped)

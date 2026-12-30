@@ -72,7 +72,7 @@ once it has been read, and an `Arrow.Stream` over an `IO` or a pipe can be itera
 For stream-format input, `Arrow.Stream` reads each batch as the iteration reaches it,
 even while the producer is still writing. Pass an `IO` or a pipe path such as a FIFO
 made with `mkfifo` or `/dev/stdin` connected to a pipe. Arrow closes a pipe it opens
-when the stream ends or reaches its row limit. If you stop early, call
+when the stream ends, reaches its row limit, or fails. If you stop early, call
 [`Arrow.release!`](@ref) on the stream. An `IO` you pass in stays open.
 
 `Arrow.Table` reads a pipe to the end. So does `Arrow.Stream` for file-format input,

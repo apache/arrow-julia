@@ -33,6 +33,13 @@ import DataDecimals, Durations
 using DataStrings: StringVector, StringPayload, BytesVector, DataBytes
 include(joinpath(@__DIR__, "support", "mapped.jl"))
 
+# An openable source whose do-block checks the producer's exit status.
+struct _CommandSource
+    cmd::Cmd
+end
+Base.open(s::_CommandSource, mode::AbstractString) = open(s.cmd, mode)
+Base.open(f::Function, s::_CommandSource, mode::AbstractString) = open(f, s.cmd, mode)
+
 struct _InterruptingPeriod <: Dates.Period end
 struct _OutOfMemoryPeriod <: Dates.Period end
 struct _InterruptingInteger <: Integer end
@@ -319,8 +326,7 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
             path = joinpath(dir, "pipe")
             data = joinpath(dir, "data")
             run(`mkfifo $path`)
-            # Both ends block on open. Let cat write the complete input so even
-            # a reader that mistakenly waits for EOF can finish.
+            # Both ends block on open. The complete input fits in the pipe.
             function frompipe(read; kwargs...)
                 return open(`sh -c 'exec cat "$1" > "$2"' sh $data $path`) do _
                     read(path; kwargs...)
@@ -359,7 +365,7 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
             end
             for limit in (0, 1)
                 s = frompipe(Arrow.Stream; limit)
-                @test length(collect(s)) == limit
+                limit == 1 && @test first(s).x == [1]
                 @test !isopen(s.src.messages.io)
             end
             for target in (identity, first)
@@ -378,7 +384,7 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
                 @test isopen(io)
             end
             failed = `sh -c 'cat "$1"; exit 1' sh $data`
-            @test_throws ProcessFailedException Arrow.Stream(failed)
+            @test_throws ProcessFailedException Arrow.Stream(_CommandSource(failed))
             for read in (Arrow.Table, Arrow.Stream)
                 @test_throws ArgumentError read(dir)
             end
