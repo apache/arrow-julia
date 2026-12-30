@@ -885,7 +885,7 @@ function _forcestrings(p::_PendingStrings)
             # `b`'s type is known at run time; see `_uninferred`.
             build! = (k, _) -> (_buildchunk!(b, k); nothing)
             _uninferred(_foreach, build!, length(b.chunks), p.ntasks)
-            c = _finishbuild(b)
+            c = _finishbuild(b)::AbstractVector
             @atomic :release p.column = c
             # The chunks hold the batches' offsets, decompressed ones included.
             empty!(b.chunks)
@@ -1735,6 +1735,9 @@ end
 # column, as on every other read path.
 function _vieweltype(f::AC.Field, datas, ctx::_ViewContext)
     _labelled(f, ctx) && return _labelledeltype(f, datas, ctx)
+    # A run-end column's rows are its values.
+    f.type isa AC.RunEndEncodedType &&
+        return _vieweltype(f.children[2], _childdatas(datas, 2), ctx)
     B = _viewbasetype(f, ctx, datas)
     B === Missing && return Missing
     # A union has no validity of its own: its children's types carry nulls.

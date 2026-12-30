@@ -33,6 +33,11 @@ import DataDecimals, Durations
 using DataStrings: StringVector, StringPayload, BytesVector, DataBytes
 include(joinpath(@__DIR__, "support", "mapped.jl"))
 
+struct _HiddenType end
+Base.show(::IO, ::Type{_HiddenType}) = error("rendered an off-screen type")
+struct _MultilineType end
+Base.show(io::IO, ::MIME"text/plain", ::Type{_MultilineType}) = println(io, "details")
+
 # An openable source whose do-block checks the producer's exit status.
 struct _CommandSource
     cmd::Cmd
@@ -735,6 +740,62 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         @test Tables.columnnames(s) == [:a, :b]
         @test_throws ArgumentError DataAPI.nrow(s)
         @test first(s).b == tbl.b
+    end
+
+    @testset "displaying nested column types" begin
+        limited(x, width, height=24) = sprint(
+            show,
+            MIME"text/plain"(),
+            x;
+            context=(:limit => true, :displaysize => (height, width)),
+        )
+        ints = Int64[1, 2]
+        rows = [(x=i, y=[(z=i,)]) for i in ints]
+        bytes = take!(Arrow.tobuffer((a=ints, bb=[1.5, missing], größe=rows)))
+        schema = """
+        schema:
+         :a      Int64
+         :bb     Union{Missing, Float64}
+         :größe  @NamedTuple{x::Int64, y::Arrow.ListValue{@NamedTuple{z::Int64}}}"""
+        t = Arrow.Table(bytes)
+        @test repr(t) == "Arrow.Table with 2 rows, 3 columns, and " * schema
+        for x in (t, Arrow.Stream(bytes))
+            @test endswith(repr("text/plain", x), schema)
+            @test limited(x, 80) == repr(x)
+            @test endswith(limited(x, 40), " :größe  @NamedTuple{x::Int64, y::Arrow…")
+        end
+
+        table(names, cols) =
+            Arrow.Table(names, cols, nothing, nothing, Arrow.AC.ReleaseCell(), 0)
+        # Each type fits on one line. Limited output omits alias expansions.
+        t = table([:a, :b], AbstractVector[_MultilineType[], Vector{Int64}[]])
+        firstrow = " :a  $(repr(_MultilineType))\n"
+        @test occursin(firstrow, repr(t))
+        @test endswith(limited(t, 80), firstrow * " :b  Vector{Int64}")
+
+        # Neither a hidden column nor a field beyond the right edge is rendered.
+        T = NamedTuple{(Symbol("界"^20),),Tuple{_HiddenType}}
+        cols = AbstractVector[NTuple{40,Int64}[], _HiddenType[], _HiddenType[], T[]]
+        t = table([:a, :hidden, :other, :b], cols)
+        for width in (30, 31)
+            @test endswith(
+                limited(t, width, 7),
+                " :a  NTuple{40, Int64}\n ⋮\n :b  @NamedTuple{" * "界"^6 * "…",
+            )
+        end
+    end
+
+    @testset "column access infers a vector" begin
+        for (f, K) in (
+            (Tables.getcolumn, Symbol),
+            (Tables.getcolumn, Int),
+            (getproperty, Symbol),
+            (getindex, Symbol),
+            (getindex, Int),
+            (getindex, String),
+        )
+            @test only(Base.return_types(f, (Arrow.Table, K))) === AbstractVector
+        end
     end
 
     @testset "Stream batches take the read keywords" begin

@@ -2416,5 +2416,79 @@ function Base.show(io::IO, s::Stream)
         print(io, "Arrow.Stream with ", n, n == 1 ? " record batch, " : " record batches, ")
         print(io, cols, ", and schema:\n")
     end
-    show(IOContext(io, :print_schema_header => false), Tables.schema(s))
+    _showschema(io, _schematable(s))
+end
+function Base.show(io::IO, t::Table)
+    print(io, "Arrow.Table with ", Tables.rowcount(t), " rows, ")
+    print(io, DataAPI.ncol(t), " columns, and schema:\n")
+    _showschema(io, t)
+end
+
+# Show only the visible rows, with one rendering of each column type.
+function _showschema(io::IO, t::Table)
+    names = getfield(t, :names)
+    columns = getfield(t, :columns)
+    n = length(names)
+    n == 0 && return
+    rows, width = get(io, :limit, false) ? displaysize(io) : (typemax(Int), typemax(Int))
+    width < 5 && return print(io, '…')
+    # Leave room for the header and prompt, as in Base.print_matrix.
+    height = max(1, rows - 4)
+    indices = if n <= height
+        1:n
+    else
+        top = height ÷ 2
+        bottom = height - top - 1
+        [1:top; 0; (n - bottom + 1):n]
+    end
+    labels = [i == 0 ? "⋮" : _schematext(io, names[i], width - 4) for i in indices]
+    # Cap the padding so one long name doesn't crowd out the other types.
+    namewidth = min(maximum(textwidth, labels), width ÷ 2)
+    for (i, label) in zip(indices, labels)
+        i == first(indices) || println(io)
+        print(io, ' ', label)
+        i == 0 && continue
+        used = textwidth(label)
+        padding = max(0, namewidth - used) + 2
+        room = width - 1 - used - padding
+        print(io, ' '^padding, _schematext(io, _eltypeof(columns[i]), room))
+    end
+end
+
+# A nested type name can span thousands of characters. Stop Julia's printer
+# as soon as the next character would wrap.
+struct _SchemaFull <: Exception end
+mutable struct _SchemaIO <: IO
+    const buf::IOBuffer
+    left::Int
+    cut::Int
+end
+function Base.write(io::_SchemaIO, byte::UInt8)
+    buf = io.buf
+    Base.write(buf, byte)
+    # Writes append while the read position tracks complete UTF-8 characters.
+    if bytesavailable(buf) >= leading_ones(peek(buf, UInt8))
+        io.left -= textwidth(Base.read(buf, Char))
+        io.left < 0 && throw(_SchemaFull())
+        io.left > 0 && (io.cut = position(buf)) # leave room for the ellipsis
+    end
+    return 1
+end
+
+function _schematext(io::IO, @nospecialize(x), width::Int)
+    if !get(io, :limit, false)
+        # Fall back to single-line output as in Base.print_matrix.
+        text = sprint(show, MIME"text/plain"(), x; context=io)
+        return occursin('\n', text) ? sprint(show, x; context=io) : text
+    end
+    out = _SchemaIO(IOBuffer(append=true), width, 0)
+    try
+        # The text/plain printer can buffer an entire alias expansion.
+        show(IOContext(IOContext(out, io), :color => false), x)
+    catch e
+        e isa _SchemaFull || rethrow()
+        truncate(out.buf, out.cut)
+        print(out.buf, '…')
+    end
+    return String(take!(out.buf))
 end

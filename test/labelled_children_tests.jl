@@ -501,6 +501,22 @@ end
     @test table.x == [(:b,), (:a,)]
 end
 
+@testset "labelled values written run-end encoded" begin
+    id = UUID(1)
+    for x in (
+        [:a, :a, :b],
+        [:a, missing, missing],
+        [id, id, UUID(2)],
+        [Point(1, 2), Point(1, 2), Point(3, 4)],
+        [(k=:a, n=1), (k=:a, n=1), (k=:b, n=2)],
+        [(p=Point(1, 2),), (p=Point(1, 2),), (p=Point(3, 4),)],
+    )
+        column = Arrow.Table(Arrow.tobuffer((x=Arrow.RunEndEncode(x),))).x
+        @test isequal(column, x)
+        @test eltype(column) === eltype(x)
+    end
+end
+
 @testset "retained typed rows, Writer and append" begin
     x = [missing, (k=Point(1, 2),)]
     t = Arrow.Table(Arrow.tobuffer((; x)))

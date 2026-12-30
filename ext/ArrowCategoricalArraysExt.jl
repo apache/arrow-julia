@@ -29,7 +29,8 @@ function Arrow._narrowcolumn(
 )
     eltype(col) <: Missing && return col
     values = collect(Missing, col)
-    return col isa Arrow.DictEncode ? Arrow.DictEncode(values) : values
+    col isa Arrow.DictEncode && return Arrow.DictEncode(values)
+    return col isa Arrow.RunEndEncode ? Arrow.RunEndEncode(values) : values
 end
 
 Arrow._isordered(x::CategoricalArrays.CategoricalArray) = CategoricalArrays.isordered(x)
