@@ -15,6 +15,24 @@
 # specific language governing permissions and limitations
 # under the License.
 
-using Test, ArrowTypes, UUIDs, Sockets, OffsetArrays
+using Test, Aqua, ArrowTypes, UUIDs, Sockets, OffsetArrays
 
 include("tests.jl")
+
+@testset "Aqua" begin
+    Aqua.test_all(ArrowTypes; unbound_args=false)
+
+    # Union and NTuple signatures can lose T when they collapse to a null type
+    # or Tuple{}. tests.jl checks the more specific methods for those cases.
+    nullable = (Union{Missing,Int}, Union{Nothing,Int}, Union{Missing,Nothing,Int})
+    known = [which(ArrowTypes.ArrowType, (Type{Union{Missing,Int}},))]
+    for f in (ArrowTypes.arrowname, ArrowTypes.arrowmetadata, ArrowTypes.default),
+        T in nullable
+
+        push!(known, which(f, (Type{T},)))
+    end
+    for f in (ArrowTypes.ArrowKind, ArrowTypes.arrowname, ArrowTypes.default)
+        push!(known, which(f, (Type{NTuple{2,Int}},)))
+    end
+    @test isempty(setdiff(Test.detect_unbound_args(ArrowTypes), known))
+end
