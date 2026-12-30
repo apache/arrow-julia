@@ -2746,7 +2746,9 @@ function _planlabels!(
         _arrowtypesutf8storage(arrowtypes, f) ||
             throw(ValidationError("field $(f.name) has non-string Symbol storage"))
         stored = _viewcolumn(f, [d], _ViewContext(String, ctx.budget))
-        return _checknewsymbols(arrowtypes, f, stored; nested, new, live)
+        # `stored`'s type is known at run time; see `_uninferred`.
+        _uninferred(_checknewsymbols, arrowtypes, f, stored; nested, new, live)
+        return nothing
     end
     target === nothing || (convert = false)
     if t isa AC.DictionaryType

@@ -1771,7 +1771,8 @@ function _arrowtypescolumn(
         # lifting below, which converts its raw-domain leaves in place.
         return _publiccolumn(f, _postconvertfield(f, col, ctx.budget), ctx.budget)
     end
-    target === Symbol && _checknewsymbols(ctx, f, col; nested)
+    # `col`'s type is known at run time; see `_uninferred`.
+    target === Symbol && _uninferred(_checknewsymbols, ctx, f, col; nested)
     _chargevector!(ctx.budget, Any, length(col), "ArrowTypes lifting workspace")
     # `f` is an immutable struct held inline in this frame: box it once,
     # behind a call boundary the optimizer cannot fold away, so the dynamic
