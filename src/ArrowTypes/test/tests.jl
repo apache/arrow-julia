@@ -21,6 +21,7 @@ struct Person
     id::Int
     name::String
 end
+ArrowTypes.fromarrow(::Type{Tuple{Person}}, row) = (ArrowTypes.fromarrow(Person, row),)
 
 # Keep these fixtures at top level. Julia 1.0 does not permit type definitions
 # inside the local scope introduced by `@testset`.
@@ -42,6 +43,11 @@ struct WrappedSet <: AbstractSet{Int}
     values::Set{Int}
 end
 ArrowTypes.fromarrow(::Type{WrappedSet}, x) = WrappedSet(Set(x.values))
+
+struct ByteCount
+    n::Int
+end
+ArrowTypes.fromarrow(::Type{ByteCount}, ptr, len) = ByteCount(len)
 
 @testset "ArrowTypes" begin
     @test ArrowTypes.ArrowKind(MyInt) == ArrowTypes.PrimitiveKind()
@@ -69,6 +75,7 @@ ArrowTypes.fromarrow(::Type{WrappedSet}, x) = WrappedSet(Set(x.values))
 
     @test ArrowTypes.fromarrow(Int, 1) === 1
     @test ArrowTypes.fromarrow(Person, 1, "bob") == Person(1, "bob")
+    @test ArrowTypes.fromarrow(Union{Missing,Person}, 1, "bob") == Person(1, "bob")
     @test ArrowTypes.fromarrow(Union{Int,Missing}, missing) === missing
     @test ArrowTypes.fromarrow(Union{Int,Missing}, 1) === 1
     @test ArrowTypes.fromarrow(Union{Float64,Missing}, 1) === 1.0
@@ -114,6 +121,8 @@ ArrowTypes.fromarrow(::Type{WrappedSet}, x) = WrappedSet(Set(x.values))
         @test ArrowTypes.fromarrow(Symbol, ptr, 3) == :hey
         @test ArrowTypes.fromarrow(Base.CodeUnits, ptr, 3) == cu
         @test ArrowTypes.fromarrow(Union{Base.CodeUnits,Missing}, ptr, 3) == cu
+        @test ArrowTypes.fromarrow(ByteCount, ptr, 3) === ByteCount(3)
+        @test ArrowTypes.fromarrow(Union{Missing,ByteCount}, ptr, 3) === ByteCount(3)
     end
     for T in (Base.CodeUnits, typeof(cu))
         @test ArrowTypes.fromarrow(T, cu) === cu
@@ -189,6 +198,7 @@ ArrowTypes.fromarrow(::Type{WrappedSet}, x) = WrappedSet(Set(x.values))
         NamedTuple{(Symbol("1"), Symbol("2")),Tuple{Int,String}},
     ) == Tuple{Int,String}
     @test ArrowTypes.fromarrow(Tuple{Int,String}, nt) == (1, "bob")
+    @test ArrowTypes.fromarrow(Tuple{Person}, nt) == (Person(1, "bob"),)
     @test ArrowTypes.fromarrow(Union{Missing,Tuple{Int,String}}, nt) == (1, "bob")
     @test ArrowTypes.fromarrow(Union{Missing,typeof(nt)}, nt) == nt
     # #461

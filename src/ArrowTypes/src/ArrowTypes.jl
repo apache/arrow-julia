@@ -171,32 +171,30 @@ JuliaType(val, S, meta) = JuliaType(val, S)
 """
     ArrowTypes.fromarrow(::Type{T}, x::S) => T
 
-Interface method that provides a "deserialization hook" for a custom type `T` to be constructed from the native arrow type `S`.
-The `T` and `S` types must correspond to the definitions used in `ArrowTypes.ArrowType(::Type{T}) = S`. This is a paired method
-with [`ArrowTypes.toarrow`](@ref).
+Reconstruct `T` from its storage type `S = ArrowTypes.ArrowType(T)`. This reverses
+[`ArrowTypes.toarrow`](@ref).
 
-By default, values already of the requested type pass through unchanged. For other
-values, `Union{Missing,T}` delegates to `fromarrow(T, x)`. The usual fallback is
-`T(x)`, with named tuples passed as positional fields.
-A few `ArrowKind`s have/allow slightly more custom overloads for their `fromarrow` methods:
-  * `ListKind{true}`: for `String` types, they may overload `fromarrow(::Type{T}, ptr::Ptr{UInt8}, len::Int) = ...` to avoid
-     materializing a `String`
-  * `StructKind`:
-     * May overload `fromarrow(::Type{T}, x...)` where individual fields are passed as separate
-     positional arguments; so if my custom type `Interval` has two fields `first` and `last`, then I'd overload like
-     `ArrowTypes.fromarrow(::Type{Interval}, first, last) = ...`. Note the default implementation is
-     `ArrowTypes.fromarrow(::Type{T}, x...) = T(x...)`, so if your type already accepts all arguments in a constructor
-     no additional `fromarrow` method should be necessary (default struct constructors have this behavior).
-     * Alternatively, may overload `fromarrowstruct(::Type{T}, ::Val{fnames}, x...)`, where `fnames` is a tuple of the
-     field names corresponding to the values in `x`. This approach is useful when you need to implement deserialization
-     in a manner that is agnostic to the field order used by the serializer. When implemented, `fromarrowstruct` takes precedence over `fromarrow` in `StructKind` deserialization.
+By default, a single value already of the requested type passes through unchanged.
+Otherwise, `Union{Missing,T}` delegates to `fromarrow(T, args...)` with the original
+arguments. The usual fallback is `T(args...)`.
+
+For `ListKind{true}`, define `fromarrow(::Type{T}, ptr::Ptr{UInt8}, len::Int)`
+to read the bytes directly. The fallback copies them into a `String`.
+
+For `StructKind`, fields are passed as positional arguments, as in
+`fromarrow(::Type{Interval}, first, last)`. The default for a named tuple
+also passes its fields in order. To match fields by name, define
+`fromarrowstruct(::Type{T}, ::Val{names}, args...)`, where `names` is the tuple
+of field names. This hook takes precedence over `fromarrow` for struct reads.
 """
 function fromarrow end
-fromarrow(::Type{T}, x...) where {T} = T(x...)
-function fromarrow(::Type{T}, x) where {T}
-    x isa T && return x
-    T isa Union && Missing <: T && return fromarrow(_nonmissingtype(T), x)
-    return _fromarrow(T, x)
+# A single-value method avoids reboxing unchanged values on dynamic calls.
+fromarrow(::Type{T}, x) where {T} = x isa T ? x : _fromarrow(T, x)
+@inline fromarrow(::Type{T}, x::Vararg{Any,N}) where {T,N} = _fromarrow(T, x...)
+
+@inline function _fromarrow(::Type{T}, x::Vararg{Any,N}) where {T,N}
+    T isa Union && Missing <: T && return fromarrow(_nonmissingtype(T), x...)
+    return _fromstorage(T, x...)
 end
 
 # On Julia 1.0 and 1.1, nonmissingtype can leave Union{Missing,Base.CodeUnits} unchanged.
@@ -207,8 +205,8 @@ else
 end
 
 # Keep storage-specific fallbacks separate so they don't compete with
-# a package's fromarrow(::Type{MyType}, x) method.
-_fromarrow(::Type{T}, x) where {T} = T(x)
+# a package's fromarrow(::Type{MyType}, x...) method.
+_fromstorage(::Type{T}, x...) where {T} = T(x...)
 
 "NullKind data is not stored physically — the value is constant, so only the length is needed."
 struct NullKind <: ArrowKind end
@@ -250,7 +248,7 @@ ArrowKind(::Type{<:AbstractString}) = ListKind{true}()
 # Treat Base.CodeUnits as a Binary arrow type
 ArrowKind(::Type{<:Base.CodeUnits}) = ListKind{true}()
 
-fromarrow(::Type{T}, ptr::Ptr{UInt8}, len::Int) where {T} =
+_fromstorage(::Type{T}, ptr::Ptr{UInt8}, len::Int) where {T} =
     fromarrow(T, unsafe_string(ptr, len))
 function fromarrow(::Type{T}, x) where {T<:Base.CodeUnits}
     x isa T && return x
@@ -272,7 +270,7 @@ _symbol(ptr, len) = ccall(:jl_symbol_n, Ref{Symbol}, (Ptr{UInt8}, Int), ptr, len
 fromarrow(::Type{Symbol}, ptr::Ptr{UInt8}, len::Int) = _symbol(ptr, len)
 
 ArrowKind(::Type{<:AbstractArray}) = ListKind()
-_fromarrow(::Type{A}, x::AbstractVector{T}) where {A<:AbstractVector{T}} where {T} =
+_fromstorage(::Type{A}, x::AbstractVector{T}) where {A<:AbstractVector{T}} where {T} =
     convert(A, x)
 ArrowKind(::Type{<:AbstractSet}) = ListKind()
 ArrowType(::Type{T}) where {T<:AbstractSet{S}} where {S} = Vector{S}
@@ -280,7 +278,7 @@ toarrow(x::AbstractSet) = collect(x)
 const SET = Symbol("JuliaLang.Set")
 arrowname(::Type{<:AbstractSet}) = SET
 JuliaType(::Val{SET}, ::Type{T}) where {T<:AbstractVector{S}} where {S} = Set{S}
-_fromarrow(::Type{T}, x::NamedTuple) where {T<:AbstractSet} = T(x)
+_fromstorage(::Type{T}, x::NamedTuple) where {T<:AbstractSet} = T(x)
 
 "FixedSizeListKind data are stored in a single contiguous buffer; individual elements can be computed based on the fixed size of the lists"
 struct FixedSizeListKind{N,T} <: ArrowKind end
@@ -348,7 +346,7 @@ forwards to `fromarrow(T, x...)`.
 """
 @inline fromarrowstruct(T::Type, ::Val, x...) = fromarrow(T, x...)
 
-_fromarrow(::Type{T}, x::NamedTuple) where {T} = fromarrow(T, Tuple(x)...)
+_fromstorage(::Type{T}, x::NamedTuple) where {T} = fromarrow(T, Tuple(x)...)
 
 ArrowKind(::Type{<:Tuple}) = StructKind()
 ArrowKind(::Type{Tuple{}}) = StructKind()
@@ -358,7 +356,7 @@ arrowname(::Type{NTuple{N,T}}) where {N,T} = EMPTY_SYMBOL
 arrowname(::Type{T}) where {T<:Tuple} = TUPLE
 arrowname(::Type{Tuple{}}) = TUPLE
 JuliaType(::Val{TUPLE}, ::Type{NamedTuple{names,types}}) where {names,types<:Tuple} = types
-fromarrow(::Type{T}, x::NamedTuple) where {T<:Tuple} = Tuple(x)
+_fromstorage(::Type{T}, x::NamedTuple) where {T<:Tuple} = Tuple(x)
 
 # VersionNumber
 const VERSION_NUMBER = Symbol("JuliaLang.VersionNumber")
