@@ -61,6 +61,11 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, CategoricalArrays, DataAP
             @test isequal(Arrow.Table(bytes).x, v)
             @test eltype(Arrow.Table(bytes).x) == eltype(v)
         end
+        v = [("a", 1), ("a", 1), missing, ("b", 2)]
+        t = Arrow.Table(marked(v))
+        rewritten = bytesof(t)
+        @test fieldof(rewritten).type isa AC.RunEndEncodedType
+        @test isequal(Arrow.Table(rewritten).x, v)
     end
 
     @testset "empty columns, batches, and dictencode" begin
@@ -72,9 +77,15 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, CategoricalArrays, DataAP
         bytes = marked([1, 1, 1, 2, 2]; batchsize=2)
         @test [b.x.runends for b in Arrow.Stream(bytes)] == [[2], [1, 2], [1]]
         @test Arrow.Table(bytes).x == [1, 1, 1, 2, 2]
+        shifted = view([0, 1, 1, 2, 2], Base.IdentityUnitRange(2:5))
+        @test Arrow.Table(marked(shifted; batchsize=2)).x == [1, 1, 2, 2]
         for dictencode in (true, :x, false)
             bytes = marked([1, 1, 2]; dictencode)
             @test fieldof(bytes).type isa AC.RunEndEncodedType
+        end
+        if Sys.WORD_SIZE == 64
+            n = Int(typemax(Int32)) + 1
+            @test_throws "run-end type Int32" marked(1:n; batchsize=n)
         end
     end
 
@@ -87,6 +98,14 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, CategoricalArrays, DataAP
         end
         x = Arrow.Table(marked(Union{Int,Float64}[1, 2.5, 2.5])).x
         @test x == [1, 2.5, 2.5] && eltype(x) == Union{Int,Float64}
+        # Equal list contents merge, but union tags and NaN payloads survive.
+        U = Union{Int64,Float64}
+        a = reinterpret(Float64, 0x7ff8000000000001)
+        b = reinterpret(Float64, 0x7ff8000000000002)
+        x = Arrow.Table(marked([U[1], U[1], U[1.0], U[a], U[a], U[b]])).x
+        @test x.runends == [2, 3, 5, 6]
+        @test only(x[1]) === Int64(1) && only(x[3]) === 1.0
+        @test only(x[4]) === a && only(x[6]) === b
     end
 
     @testset "missing values in a later batch only" begin
@@ -95,11 +114,29 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, CategoricalArrays, DataAP
             categorical(["a", "a", missing, "b"]),
             PooledArray(["a", "a", missing, "b"]),
         )
-            for x in (Arrow.RunEndEncode(v), v)
+            for x in (Arrow.RunEndEncode(v), v, Arrow.DictEncode(v))
                 bytes = bytesof((; x); batchsize=2)
                 @test isequal(collect(Arrow.Table(bytes).x), collect(v))
             end
         end
+    end
+
+    @testset "categorical columns retain the declared level type and nullability" begin
+        S = Union{Missing,String}
+        for v in (String[], S[missing, missing], S["a"])
+            c = categorical(v)
+            for x in (c, Arrow.RunEndEncode(c))
+                bytes = bytesof((; x); batchsize=1)
+                @test fieldof(bytes).nullable == (Missing <: eltype(v))
+                back = Arrow.Table(bytes; stringtype=String).x
+                @test eltype(back) == eltype(v)
+                @test isequal(back, v)
+            end
+        end
+        c = categorical(["b", "a", missing]; levels=["a", "b", "unused"], ordered=true)
+        back = Arrow.Table(bytesof((x=Arrow.DictEncode(c),); batchsize=2)).x
+        @test DataAPI.levels(back) == ["a", "b", "unused"]
+        @test CategoricalArrays.isordered(back)
     end
 
     @testset "the schema decides a later table's encoding" begin
@@ -126,6 +163,18 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, CategoricalArrays, DataAP
                 Arrow.write(w, (; x=Arrow.RunEndEncode([2, 2])))
             end
             @test Arrow.Table(take!(io)).x == [1, 1, 2, 2]
+        end
+        for first in (Int64[1], Arrow.RunEndEncode(Int64[1]))
+            io = IOBuffer()
+            Arrow.Writer(io) do w
+                Arrow.write(w, (; x=first))
+                Arrow.write(w, (; x=categorical(Int32[2, 2])))
+                Arrow.write(w, (; x=Arrow.DictEncode(categorical(Int32[3, 3]))))
+            end
+            bytes = take!(io)
+            encoded = fieldof(bytes).type isa AC.RunEndEncodedType
+            @test encoded == (first isa Arrow.RunEndEncode)
+            @test Arrow.Table(bytes).x == [1, 2, 2, 3, 3]
         end
         io = IOBuffer()
         Arrow.write(io, (; x=Arrow.RunEndEncode([1, 1])); file=false)

@@ -38,12 +38,13 @@ Base.getindex(d::DictEncode, i::Int) = d.data[i]
 """
     Arrow.RunEndEncode(v)
 
-Mark a column for run-end encoding in [`Arrow.write`](@ref): each run of equal
-neighbouring values is stored once, with the row it ends at, which saves space in
-sorted or slowly changing columns. A record batch of it reads back as an
+Mark a column for run-end encoding in [`Arrow.write`](@ref). Within each batch,
+neighbouring values with identical storage form one run, stored as a value
+and the row it ends at. A record batch reads back as an
 [`Arrow.RunEndEncoded`](@ref) column, or as a plain `Vector` when its values
 convert as they are read (`Symbol`s, `UUID`s). Run ends are `Int32`s.
-`dictencode` does not apply to a marked column.
+`dictencode` does not apply to a marked column. In an [`Arrow.Writer`](@ref),
+the first table fixes the encoding for later tables.
 """
 struct RunEndEncode{T,V<:AbstractVector{T}} <: AbstractVector{T}
     data::V
@@ -91,7 +92,7 @@ Keywords:
   is written unencoded, since pyarrow cannot read a dictionary of
   `arrow.uuid` values; an `Arrow.DictEncode` of UUIDs is an error, and a
   dictionary of UUIDs read from Arrow keeps its encoding unless
-  `dictencode=false`.
+  `dictencode=false`. [`Arrow.RunEndEncode`](@ref) takes precedence over `dictencode`.
 - `dictdeltas`: write the categories a dictionary gains in later partitions
   as delta dictionary batches (see [`Arrow.Writer`](@ref)).
 - `largelists`: declare 64-bit offsets (LargeUtf8, LargeBinary, LargeList).
@@ -632,11 +633,11 @@ Base.@nospecializeinfer function _writepartition!(
     if w.st !== nothing
         for (j, f) in enumerate((w.schema::AC.Schema).fields)
             col = columns[j]
-            if f.type isa AC.RunEndEncodedType
-                col isa RunEndEncode || (columns[j] = RunEndEncode(col))
-            elseif col isa RunEndEncode
-                columns[j] = col.data
+            t = f.type
+            if col isa RunEndEncode || (col isa DictEncode && !(t isa AC.DictionaryType))
+                col = col.data
             end
+            columns[j] = t isa AC.RunEndEncodedType ? _uninferred(RunEndEncode, col) : col
         end
     end
     # The first partition fixes the schema. Later empty partitions can
@@ -963,14 +964,16 @@ function _partitionhints(w::Writer, columns, own)
             prior !== nothing ? length(prior) :
             retainedown !== nothing ? length(retainedown) : 0
         col = columns[j]
-        if col isa DictEncode
-            T = Base.nonmissingtype(_eltypeof(col.data))
+        # A marked categorical column still supplies its own unwrapped pool.
+        values = col isa DictEncode ? col.data : col
+        if _uninferred(_hasrefpool, values)::Bool &&
+           (w.st === nothing || (w.schema::AC.Schema).fields[j].type isa AC.DictionaryType)
+            hint = _extendpool(hint, last(_uninferred(_refpoolvalues, values)::Tuple))
+        elseif col isa DictEncode
+            T = Base.nonmissingtype(_eltypeof(values))
             writetype = isconcretetype(T) ? T : nothing
-            all(ismissing, col.data) || (hint = _dictionarypool(col.data, hint; writetype))
-        elseif _hasrefpool(col) && (
-            w.st === nothing || (w.schema::AC.Schema).fields[j].type isa AC.DictionaryType
-        )
-            hint = _extendpool(hint, last(_uninferred(_refpoolvalues, col)))
+            _uninferred(all, ismissing, values)::Bool ||
+                (hint = _uninferred(_dictionarypool, values, hint; writetype))
         end
         hints[j] = hint === nothing ? nothing : _PoolHint(hint, prefix)
     end
@@ -984,7 +987,10 @@ function _narrowcolumn(name::String, @nospecialize(col::AbstractVector))
     anylists = T === Any || (T <: AbstractVector && eltype(T) === Any)
     # A dictionary column infers its abstract value type from its pool.
     col isa DictEncode && return anylists ? DictEncode(_narrowlists(col.data, name)) : col
-    col isa RunEndEncode && return RunEndEncode(_narrowcolumn(name, col.data))
+    if col isa RunEndEncode
+        data = _uninferred(_narrowcolumn, name, col.data)
+        return data === col.data ? col : _uninferred(RunEndEncode, data)
+    end
     anylists && (col = _narrowlists(col, name))
     narrowed = _uninferred(
         _narrowabstractcolumn,
@@ -1580,8 +1586,7 @@ function _rowslice(@nospecialize(col::AbstractVector), r::UnitRange{Int})
 end
 _rowview(@nospecialize(col::AbstractVector), r) = view(col, r)
 _rowview(col::DictEncode, r) = DictEncode(_rowslice(col.data, r .- (firstindex(col) - 1)))
-_rowview(col::RunEndEncode, r) =
-    RunEndEncode(_rowslice(col.data, r .- (firstindex(col) - 1)))
+_rowview(col::RunEndEncode, r) = RunEndEncode(_rowview(col.data, r))
 # A record batch that is exactly one of a chained column's arrays (one batch it
 # was read from, say) is that array.
 function _rowview(@nospecialize(col::ChainedVector), r)
@@ -1983,10 +1988,15 @@ type, when every value converts exactly (`Int32` into `Int64`, `Float32` into
 function _widenparts(expected::AC.Field, p)
     t = expected.type
     if t isa AC.RunEndEncodedType && p isa RunEndEncode
-        widened = _widenparts(expected.children[2], p.data)
-        return widened === nothing ? nothing : RunEndEncode(widened)
+        widened = _uninferred(_widenparts, expected.children[2], p.data)
+        return widened === nothing ? nothing : _uninferred(RunEndEncode, widened)
     end
     t isa Union{AC.IntType,AC.FloatType} || return nothing
+    # Widen the same unwrapped values the fresh build used.
+    if _hasrefpool(p)
+        values = first(_uninferred(_refpoolvalues, p)::Tuple)
+        values === p || return _uninferred(_widenparts, expected, values)
+    end
     T = AC.juliatype(t)
     S = Base.nonmissingtype(eltype(p))
     S === T && return p

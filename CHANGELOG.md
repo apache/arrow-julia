@@ -27,12 +27,12 @@
 
 ### Fixed
 
-- Run-end encoded `nothing`s, and other values stored as Arrow Null, read as themselves
-  instead of `missing`. A run-end encoded union without nulls reads without `Missing` in
-  its element type.
-- A `CategoricalArray` whose missing values are not in its first record batch writes; its
-  later batches were an error. A column that allows missing values is nullable, whether
-  or not it holds any.
+- Run-end encoded `nothing`s and other registered values stored as Arrow Null read as
+  themselves instead of `missing`. A run-end encoded union takes its nullability from
+  its children.
+- A `CategoricalArray` keeps its level type even with no levels. If it allows missing
+  values, its field is nullable even when the first batch has none.
+- Rewriting a table with mixed-type tuples keeps their positional fields.
 
 ## 3.0.0 - Unreleased
 

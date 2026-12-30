@@ -800,9 +800,11 @@ function _structpart(spec, v::AbstractVector, context)
     present = Bool[x !== missing for x in v]
     nc = count(!, present)
     _checknulls(spec, nc)
-    # Retained rows are typed NamedTuples with the field's names, or rows
-    # materialized under labels (ordered `Pair` vectors).
-    typed = R <: NamedTuple && isconcretetype(R) || !(spec isa AC.Field)
+    # A labelled Tuple lowers to positional fields named "1", "2", ...
+    # Other retained rows are NamedTuples or ordered Pair vectors.
+    typed =
+        !(spec isa AC.Field) ||
+        (isconcretetype(R) && (R <: NamedTuple || (context.lowered && R <: Tuple)))
     if spec isa AC.Field
         typed ? _checkrownames(spec, R) : _validateretainedstructrows(spec, v)
     end
@@ -3596,21 +3598,13 @@ function _runendparts(name, runfield::AC.Field, valuespec, E::Type, v, context)
     # The run search compiles for the column's own type (see `_uninferred`).
     runends, runvalues = _uninferred(_runs, RT, E, v)::Tuple
     valuefield, valuedata = _constructpart(valuespec, runvalues; context)
-    # Neighbouring runs whose values are stored alike are one run.
-    selected = Int[]
-    previous = nothing
-    for i = 1:(valuedata.len)
-        key = _storedkey(valuefield, valuedata, Int64(i))
-        if i == 1 || !isequal(key, previous)
-            push!(selected, i)
-        end
-        runends[length(selected)] = runends[i]
-        previous = key
-    end
-    if length(selected) < valuedata.len
-        valuedata = _takerows(valuefield, valuedata, selected)
-        resize!(runends, length(selected))
-    end
+    valuedata = _uninferred(
+        _mergeruns!,
+        valuefield.type,
+        valuefield,
+        valuedata,
+        runends,
+    )::AC.ArrayData
     builtrunfield, runenddata = _constructpart(runfield, runends; context)
     d = AC.ArrayData(
         AC.RunEndEncodedType(),
@@ -3620,6 +3614,24 @@ function _runendparts(name, runfield::AC.Field, valuespec, E::Type, v, context)
         nullcount=0,
     )
     return AC.Field[builtrunfield, valuefield], d
+end
+
+# Keep the first value and last end of neighbouring runs stored alike.
+function _mergeruns!(t, f, d, ends)
+    selected = Int[]
+    for i = 2:(d.len)
+        if _poolvalueequal(t, f, d, i - 1, d, i)
+            isempty(selected) && append!(selected, 1:(i - 1))
+        elseif isempty(selected)
+            continue
+        else
+            push!(selected, i)
+        end
+        ends[length(selected)] = ends[i]
+    end
+    isempty(selected) && return d
+    resize!(ends, length(selected))
+    return _takerows(f, d, selected)
 end
 
 "The run ends of `v`, as `RT`s, and each run's value, in a vector of `E`."
@@ -4187,15 +4199,17 @@ function _refpoolvalues(x::AbstractVector)
     T = Base.nonmissingtype(_eltypeof(x))
     mapped = ArrowTypes.ArrowType(T) !== T || ArrowTypes.arrowname(T) !== Symbol()
     pool = DataAPI.refpool(x)
-    unwrap =
-        !mapped &&
-        _uninferred(any, v -> v !== missing && DataAPI.unwrap(v) !== v, pool)::Bool
-    # Iterate: CategoricalArrays' ref pool is indexed from zero.
-    unwrap || return x, T[v for v in pool if v !== missing]
+    hint = mapped ? nothing : _uninferred(_unwrappedpool, T, pool)
+    hint === nothing && return x, T[v for v in pool if v !== missing]
     # The pool, not the rows, gives the type: every batch's rows then have it.
-    hint = [DataAPI.unwrap(v) for v in pool if v !== missing]
-    E = Missing <: _eltypeof(x) ? Union{Missing,eltype(hint)} : eltype(hint)
+    U = _eltypeof(hint)
+    E = Missing <: _eltypeof(x) ? Union{Missing,U} : U
     return E[DataAPI.unwrap(v) for v in x], hint
+end
+
+function _unwrappedpool(::Type, pool)
+    any(v -> v !== missing && DataAPI.unwrap(v) !== v, pool) || return nothing
+    return [DataAPI.unwrap(v) for v in pool if v !== missing]
 end
 
 """

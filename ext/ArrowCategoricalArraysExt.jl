@@ -20,6 +20,11 @@ module ArrowCategoricalArraysExt
 
 import Arrow
 import CategoricalArrays
+import DataAPI
+
+# Even an empty or all-missing column declares its levels' type.
+Arrow._unwrappedpool(::Type{<:CategoricalArrays.CategoricalValue{T}}, pool) where {T} =
+    T[DataAPI.unwrap(v) for v in pool if v !== missing]
 
 Arrow._isordered(x::CategoricalArrays.CategoricalArray) = CategoricalArrays.isordered(x)
 CategoricalArrays.isordered(x::Arrow.DictEncoded) = Arrow._isordered(x)
