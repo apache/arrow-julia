@@ -799,18 +799,18 @@ function _rowchild(V::Type, v, spec, T::Type, hidden::Int, context)
     return _hiddenchild(f, V{Union{Missing,T}}(v), hidden, context)
 end
 
-# Whether values of type `R` write as a struct: a `NamedTuple`, a `Tuple`, a type
-# written by its fields, or, in streams that 3.0.0 wrote, a `CompoundPeriod`. A
-# type with an Arrow type of its own must not match a struct by its internal
-# field names.
-_isstructrow(R::Type) =
-    isconcretetype(R) && (
-        R <: Union{NamedTuple,Tuple,Dates.CompoundPeriod} ||
-        isstructtype(R) &&
-        !(R <: Union{Dates.AbstractTime,Durations.Duration,DataDecimals.Decimal}) &&
-        ArrowTypes.ArrowType(R) === R &&
-        ArrowTypes.ArrowKind(R) isa ArrowTypes.StructKind
-    )
+# Only types written by their fields may match a retained struct by name.
+function _isstructrow(R::Type)
+    isconcretetype(R) || return false
+    # Arrow 3.0.0 wrote CompoundPeriod as a struct with a periods list.
+    R <: Union{NamedTuple,Tuple,Dates.CompoundPeriod} && return true
+    # The fresh writer handles native types and VersionNumber (Utf8) before
+    # ArrowTypes' default StructKind can expose their internal fields.
+    (R === VersionNumber || _arrowtypesnativetype(R)) && return false
+    return isstructtype(R) &&
+           ArrowTypes.ArrowType(R) === R &&
+           ArrowTypes.ArrowKind(R) isa ArrowTypes.StructKind
+end
 
 function _structpart(spec, v::AbstractVector, context)
     R = Base.nonmissingtype(_eltypeof(v))

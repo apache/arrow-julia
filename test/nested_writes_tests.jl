@@ -278,12 +278,19 @@ end
     @test isequal(collect(back.l), [[1, 2], missing, Int[]])
 end
 
-@testset "a retained struct does not accept a period's internal fields" begin
+@testset "a retained struct matches types written by their fields" begin
+    # UTInstant writes by its fields even though it is a Dates.AbstractTime.
+    # A nullable input with no nulls exercises the retained builder.
+    T = Dates.UTInstant{Day}
+    io = Arrow.tobuffer((; x=[T(Day(1))]))
+    Arrow.append(io, (; x=Union{Missing,T}[T(Day(2))]))
+    @test Arrow.Table(take!(io)).x == [(periods=Day(1),), (periods=Day(2),)]
+
     rows = [(value=Int64(1),)]
     io = Arrow.tobuffer((; x=rows))
     @test_throws ArgumentError Arrow.append(io, (; x=[Day(3)]))
     @test Arrow.Table(take!(io)).x == rows
-    for x in Any[Base.UUID(1), Durations.Duration(1, 2, 3)]
+    for x in Any[Base.UUID(1), Durations.Duration(1, 2, 3), v"1.2.3"]
         T = typeof(x)
         row = NamedTuple{fieldnames(T)}(ntuple(i -> getfield(x, i), fieldcount(T)))
         io = Arrow.tobuffer((; x=[row]))

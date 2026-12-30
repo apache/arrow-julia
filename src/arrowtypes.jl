@@ -155,11 +155,10 @@ _facadevalue(::Type{T}, storage) where {T<:Union{Int128,UInt128}} =
 _facadevalue(::Type{T}, storage) where {T<:Union{Dates.Month,Dates.Year}} =
     convert(T, Dates.Month(storage))
 _facadevalue(::Type{T}, storage) where {T} = convert(T, storage)
-_facadevalue(::Type{Dates.CompoundPeriod}, storage) = _compoundperiod(storage)
 
 # Keep the three components independent. divrem preserves the sign of each
 # remainder, even at typemin, and hours never carry into calendar days.
-function _compoundperiod(x::_MonthDayNano)
+function _facadevalue(::Type{Dates.CompoundPeriod}, x::_MonthDayNano)
     years, months = divrem(x.months, 12)
     micros, nanos = divrem(x.nanos, 1000)
     millis, micros = divrem(micros, 1000)
