@@ -119,15 +119,17 @@ error that names the column; map it with [Custom types](@ref), or convert it fir
 ## Compound periods
 
 `Dates.CompoundPeriod` uses the same interval as `Durations.Duration`, with the label
-`JuliaLang.Dates.CompoundPeriod`. Years and quarters count toward months (`Int32`), weeks
-toward days (`Int32`), and hours through nanoseconds toward nanoseconds (`Int64`).
-Each total keeps its own sign and must fit its storage type.
+`JuliaLang.Dates.CompoundPeriod`. Arrow.jl sums years, quarters, and months into months
+(`Int32`), weeks and days into days (`Int32`), and hours through nanoseconds into
+nanoseconds (`Int64`). Each total keeps its own sign and must fit its storage type
+after cancellation. Custom `Dates.Period` types are unsupported.
 
 Arrow.jl splits months into years and months, keeps days as days, and splits nanoseconds
 into hours and smaller units. Even 24 hours stay separate from days. For example,
 `Month(14) + Week(1)` reads as `Year(1) + Month(2) + Day(7)`. The two values compare
-equal with `==`, but `isequal` returns `false`. `Dates` does not combine quarters with
-months, so `Quarter(1) + Month(1)`, which reads as `Month(4)`, is not `==` to it either.
+equal with `==`, but `isequal` returns `false`. A quarter alongside a month is a special
+case. `Quarter(1) + Month(1)` reads as `Dates.CompoundPeriod(Month(4))`, and `Dates`
+considers those values unequal even with `==`.
 
 ## Timestamps
 

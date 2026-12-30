@@ -100,9 +100,33 @@ function _sharedintervalraw(t::AC.IntervalType, x::Union{Dates.Month,Dates.Year}
     return _sharedintervalraw(t, Durations.Duration(Int32(_periodmonths(x)), 0, 0), name)
 end
 
+# Dates.periods has abstract elements. Keep each sum concrete and wide until
+# components have cancelled, and count whole days separately from 24 hours.
+function _compoundduration(x::Dates.CompoundPeriod, name)
+    months = days = nanos = Int128(0)
+    for p in Dates.periods(x)
+        if p isa Union{Dates.Year,Dates.Quarter,Dates.Month}
+            scale = p isa Dates.Year ? 12 : p isa Dates.Quarter ? 3 : 1
+            months = Base.checked_add(months, Int128(Dates.value(p)) * scale)
+        elseif p isa Union{Dates.Week,Dates.Day}
+            days =
+                Base.checked_add(days, Int128(Dates.value(p)) * (p isa Dates.Week ? 7 : 1))
+        else
+            n = _periodnanos(p)
+            n === nothing && throw(
+                ArgumentError(
+                    "column $name contains an unsupported period of type $(typeof(p))",
+                ),
+            )
+            nanos = Base.checked_add(nanos, n)
+        end
+    end
+    return Durations.Duration(months, days, nanos)
+end
+
 function _sharedintervalraw(t::AC.IntervalType, x::Dates.CompoundPeriod, name)
     duration = try
-        Durations.Duration(x)
+        _compoundduration(x, name)
     catch e
         e isa Union{InexactError,OverflowError} || rethrow()
         throw(
@@ -133,7 +157,7 @@ end
 # storage type, as pyarrow, Polars, and DuckDB write them: Arrow 2.x and
 # readers on Arrow C++ before 18.0 do not read decimal32/64. A rewrite of an
 # Arrow column keeps its retained width.
-function _constructsharedpart(name, v, ::Type{D}) where {D<:DataDecimals.Decimal}
+function _constructdecimalpart(name, v, ::Type{D}) where {D<:DataDecimals.Decimal}
     isconcretetype(D) || throw(
         ArgumentError(
             isempty(v) ?
@@ -148,14 +172,4 @@ function _constructsharedpart(name, v, ::Type{D}) where {D<:DataDecimals.Decimal
     f = AC.Field(name, t; nullable=Missing <: _eltypeof(v))
     # `v`'s type is known at run time; see `_uninferred`.
     return _uninferred(_retaineddecimal, f, v)::Tuple{AC.Field,AC.ArrayData}
-end
-function _constructsharedpart(
-    name,
-    v,
-    ::Type{<:Union{Durations.Duration,Dates.CompoundPeriod}},
-)
-    t = AC.IntervalType(AC.MONTH_DAY_NANO)
-    f = AC.Field(name, t; nullable=Missing <: _eltypeof(v))
-    # `v`'s type is known at run time; see `_uninferred`.
-    return _uninferred(_retainedinterval, f, v)::Tuple{AC.Field,AC.ArrayData}
 end

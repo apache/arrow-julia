@@ -35,6 +35,9 @@ include(joinpath(@__DIR__, "support", "mapped.jl"))
 
 struct _InterruptingPeriod <: Dates.Period end
 struct _OutOfMemoryPeriod <: Dates.Period end
+struct _CustomPeriod <: Dates.Period
+    value::Int64
+end
 struct _InterruptingInteger <: Integer end
 struct _ScanHookInteger <: Integer end
 Base.Int64(::_InterruptingInteger) = throw(InterruptException())
@@ -3004,6 +3007,7 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
             CP(Day(1)),
             CP(Hour(24)),
             Day(1) - Hour(1),
+            Year(-1) + Quarter(1) + Month(2) + Week(2) - Day(3),
             Month(typemax(Int32)) + Day(typemin(Int32)) + Nanosecond(typemax(Int64)),
             Month(typemin(Int32)) + Day(typemax(Int32)) + Nanosecond(typemin(Int64)),
         ]
@@ -3024,6 +3028,12 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
                 span=[bad]
             ))
         end
+        @test_throws r"column span .*_CustomPeriod" Arrow.tobuffer((;
+            span=[CP(_CustomPeriod(1))]
+        ))
+        @test_throws r"column span .*does not fit" Arrow.tobuffer((;
+            span=[[Year(1) + Month(typemax(Int32))]]
+        ))
         # Only the totals need to fit.
         @test rt((; x=[Hour(2_562_048) - Minute(60)])).x == [CP(Hour(2_562_047))]
         large = Microsecond(typemax(Int64)) - Millisecond(typemax(Int64) ÷ 1000)
@@ -3078,6 +3088,18 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         t = @test_logs (:warn, r"unsupported ARROW:extension:name") onecolumn(f, du8)
         @test t.x == [0x00, 0xfe]
         @test Arrow.Table(take!(Arrow.write(IOBuffer(), t))).x == [0x00, 0xfe]
+        # A compound period label on a year-month interval leaves the storage intact.
+        unit = AC.IntervalType(AC.YEAR_MONTH)
+        f = AC.Field(
+            "x",
+            unit;
+            nullable=false,
+            metadata=ext("JuliaLang.Dates.CompoundPeriod"),
+        )
+        d = AC.ArrayData(unit, 1, [AC.BufferSlice(), AC._databuffer(Int32[14])])
+        t = @test_logs (:warn, r"unsupported ARROW:extension:name") onecolumn(f, d)
+        @test t.x == [Durations.Duration(14, 0, 0)]
+        @test Arrow.Table(Arrow.tobuffer(t)).x == t.x
         _, ds = AC.fromjulia("x", ["{\"a\": 1}", "[]"])
         for name in ("arrow.json", "arrow.opaque")
             f = AC.Field("x", AC.Utf8Type(false); nullable=false, metadata=ext(name))

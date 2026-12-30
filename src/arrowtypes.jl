@@ -1645,8 +1645,13 @@ function _arrowtypesvalue(ctx::_ArrowTypesContext, f::AC.Field, x)
     # physical storage of public-domain values such as `nothing` and must lift.
     x === missing && !routednull && !(f.type isa AC.NullType) && return missing
     storage = _arrowtypesstoragevalue(ctx, f, x; extension_shape=true)
-    target === Dates.CompoundPeriod &&
-        _chargevector!(ctx.budget, Dates.Period, 9, "compound period components")
+    if target === Dates.CompoundPeriod && ctx.budget !== nothing
+        # The constructor takes nine boxed periods, even when it drops zeros.
+        bytes =
+            AC._materializedvectorbytes(Dates.Period, 9) +
+            9 * AC._materializedobjectbytes(sizeof(Int64))
+        _charge!(ctx.budget, bytes, "compound period components")
+    end
     # Reserve the lifted value plus the dynamic-dispatch temporaries around
     # the fromarrow hook. Childless (flat scalar) storage leaves about 140
     # bytes of boxes per lifted value; container storage's per-element

@@ -84,8 +84,12 @@ Base.@nospecializeinfer function _nativepart(
                 "(Int64[] or String[], say)",
             ),
         )
-    elseif T <: Union{DataDecimals.Decimal,Durations.Duration,Dates.CompoundPeriod}
-        return _uninferred(_constructsharedpart, name, v, T)
+    elseif T <: DataDecimals.Decimal
+        return _uninferred(_constructdecimalpart, name, v, T)
+    elseif T <: Union{Durations.Duration,Dates.CompoundPeriod}
+        t = AC.IntervalType(AC.MONTH_DAY_NANO)
+        f = AC.Field(name, t; nullable=Missing <: _eltypeof(v))
+        return _uninferred(_retainedinterval, f, v, context)
     elseif T <: Durations.Timestamp
         isconcretetype(T) || throw(
             ArgumentError(
@@ -800,12 +804,11 @@ function _structpart(spec, v::AbstractVector, context)
     present = Bool[x !== missing for x in v]
     nc = count(!, present)
     _checknulls(spec, nc)
-    # Retained rows are of one struct type (a `NamedTuple`, a `Tuple`, or a type
-    # written by its fields) with the field's names, or untyped rows (ordered
-    # `Pair` vectors).
+    # Older streams wrote CompoundPeriod as a struct with a periods list.
+    # Other scalar types must not match a struct by their internal field names.
     typed =
         !(spec isa AC.Field) ||
-        isconcretetype(R) && isstructtype(R) && !(R <: AbstractVector)
+        isconcretetype(R) && R <: Union{NamedTuple,Tuple,Dates.CompoundPeriod}
     if spec isa AC.Field
         typed ? _checkrownames(spec, R) : _validateretainedstructrows(spec, v)
     end
@@ -3445,13 +3448,14 @@ function _retaineddecimal(f::AC.Field, v::AbstractVector)
     return _retainedfield(f), d
 end
 
-function _retainedinterval(f::AC.Field, v::AbstractVector)
+function _retainedinterval(f::AC.Field, v::AbstractVector, context)
     t = f.type::AC.IntervalType
-    blank = _sharedintervalraw(t, zero(Durations.Duration), f.name)
+    name = _errname(context, f.name)
+    blank = _sharedintervalraw(t, zero(Durations.Duration), name)
     function lower(x)
-        raw = _sharedintervalraw(t, x, f.name)
+        raw = _sharedintervalraw(t, x, name)
         raw isa typeof(blank) ||
-            throw(ArgumentError("column $(f.name) must contain $(typeof(blank)) intervals"))
+            throw(ArgumentError("column $name must contain $(typeof(blank)) intervals"))
         return raw
     end
     values, validity, nc = _nullablevalues(typeof(blank), v, blank, lower)
@@ -3721,8 +3725,6 @@ _retainedview(f::AC.Field, v::AbstractVector, ::_WriterContext) = _retainedview(
 _retainedfixedbytes(f::AC.Field, v::AbstractVector, ::_WriterContext) =
     _retainedfixedbytes(f, v)
 _retaineddecimal(f::AC.Field, v::AbstractVector, ::_WriterContext) = _retaineddecimal(f, v)
-_retainedinterval(f::AC.Field, v::AbstractVector, ::_WriterContext) =
-    _retainedinterval(f, v)
 
 "One part under a retained field: the identity check, then the type's builder."
 function _constructretainedpart(f::AC.Field, v::AbstractVector, context::_WriterContext)
