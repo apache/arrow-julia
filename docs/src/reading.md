@@ -105,10 +105,10 @@ ordinary Julia arrays follow Julia's usual shallow-copy behavior.
 
 ## Memory mapping and lifetime
 
-A path is memory mapped by default, so opening a file larger than memory is cheap and
-only the pages a read touches are loaded. `mmap=false` reads the file into memory
-instead. The mapping lasts until the table and every column taken from it are garbage
-collected.
+Arrow memory maps regular files by default, so only the pages a read touches are
+loaded. The mapping lasts until the table and every column taken from it are garbage
+collected. With `mmap=false`, Arrow reads the file into memory. `Arrow.Table` always
+reads a pipe to the end.
 
 `Arrow.write` to a mapped path writes a new file and renames it over the old one, so
 columns of the old file keep reading the old contents. On Linux and macOS, deleting or
