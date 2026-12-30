@@ -153,7 +153,7 @@ run Arrow 2.x, avoid these columns or write them in the form the last column sug
 | `Minute`, `Hour`, `Day`, `Week` | an `Arrow.Duration` of seconds, with a warning | `Dates.Second.(x)` |
 | `Month`, `Year` | an `Arrow.Interval` of months, with a warning | `Dates.value.(x)` |
 | `VersionNumber` | fails when the column is read | `string.(versions)` |
-| `Durations.Duration` | cannot open the file | separate columns, or `string.(x)` |
+| `Durations.Duration`, `Dates.CompoundPeriod` | cannot open the file | separate columns, or `string.(x)` |
 | A dictionary column that gained values across partitions or `Arrow.Writer` tables, in the file format | with several threads, can fail with a `KeyError` | `dictdeltas=true`, or the stream format |
 | Decimal32 or Decimal64, kept from a file another tool wrote | wrong values, without an error | `DataFrame(table)` first, which writes Decimal128 |
 

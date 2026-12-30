@@ -138,6 +138,11 @@ one `dictencode` names, is written unencoded, because pyarrow cannot read a dict
 `arrow.uuid` values; an `Arrow.DictEncode` of `UUID`s is an error that names the column.
 A dictionary of `UUID`s read from Arrow keeps its encoding unless `dictencode=false`.
 
+The first table fixes each column's encoding. Wrapping a later column in
+`Arrow.DictEncode` leaves a plain field plain. If the first table has no rows or
+only missing values, give the dictionary a value type, for example
+`Arrow.DictEncode(categorical(Union{Missing,String}[missing]))`.
+
 ```@example writing
 using PooledArrays
 
