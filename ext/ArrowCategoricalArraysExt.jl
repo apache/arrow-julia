@@ -21,6 +21,17 @@ module ArrowCategoricalArraysExt
 import Arrow
 import CategoricalArrays
 
+# categorical([missing]) has no level type. Treat it like a Missing column
+# so a later partition can take its type from the first one.
+function Arrow._narrowcolumn(
+    ::String,
+    col::AbstractVector{<:Union{Missing,CategoricalArrays.CategoricalValue{Union{}}}},
+)
+    eltype(col) <: Missing && return col
+    values = collect(Missing, col)
+    return col isa Arrow.DictEncode ? Arrow.DictEncode(values) : values
+end
+
 Arrow._isordered(x::CategoricalArrays.CategoricalArray) = CategoricalArrays.isordered(x)
 CategoricalArrays.isordered(x::Arrow.DictEncoded) = Arrow._isordered(x)
 CategoricalArrays.isordered(x::Arrow.ChainedVector{T,<:Arrow.DictEncoded}) where {T} =

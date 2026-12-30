@@ -26,14 +26,18 @@
     Arrow.DictEncode(v)
 
 Wrap a column to write it dictionary encoded: each distinct value is stored once, in the
-dictionary, and each row as an index into it. A wrapped column stays encoded with
-`dictencode=false`.
+dictionary, and each row as an index into it. A column with a `DataAPI.refpool`
+keeps its pool order and unused entries. The wrapper overrides `dictencode=false`
+when inferring the schema. Later writes to an [`Arrow.Writer`](@ref) keep the
+first table's encoding.
 """
 struct DictEncode{T,V<:AbstractVector{T}} <: AbstractVector{T}
     data::V
 end
 Base.size(d::DictEncode) = size(d.data)
 Base.getindex(d::DictEncode, i::Int) = d.data[i]
+_dictsource(x::DictEncode) = x.data
+_dictsource(x) = x
 
 include("columnconstruction.jl")
 
@@ -619,7 +623,7 @@ Base.@nospecializeinfer function _writepartition!(
         any(eachindex(columns)) do j
             fields[j].type isa AC.DictionaryType && (
                 (own !== nothing && own[j] !== nothing && !isempty(own[j])) ||
-                _hasrefpool(columns[j])
+                _hasrefpool(_dictsource(columns[j]))
             )
         end || return nothing
     end
@@ -916,9 +920,8 @@ end
 """
 Dictionary hints for the first partition, or a partition of an Arrow source:
 the categories written so far, then the categories the partition brings (a
-pool it retains from its Arrow source, a `PooledArray`'s pool, or a
-`DictEncode` column's values), so every batch of the partition shares one
-dictionary.
+pool it retains from its Arrow source, a `DataAPI.refpool`, or the values of
+a `DictEncode` column without a pool), so every batch shares one dictionary.
 """
 function _partitionhints(w::Writer, columns, own)
     hints = Vector{Any}(undef, length(columns))
@@ -935,14 +938,13 @@ function _partitionhints(w::Writer, columns, own)
             prior !== nothing ? length(prior) :
             retainedown !== nothing ? length(retainedown) : 0
         col = columns[j]
-        if col isa DictEncode
-            T = Base.nonmissingtype(_eltypeof(col.data))
-            writetype = isconcretetype(T) ? T : nothing
-            all(ismissing, col.data) || (hint = _dictionarypool(col.data, hint; writetype))
-        elseif _hasrefpool(col) && (
-            w.st === nothing || (w.schema::AC.Schema).fields[j].type isa AC.DictionaryType
-        )
-            hint = _extendpool(hint, last(_uninferred(_refpoolvalues, col)))
+        values = _dictsource(col)
+        pool = _refpool(values)
+        if pool !== nothing &&
+           (w.st === nothing || (w.schema::AC.Schema).fields[j].type isa AC.DictionaryType)
+            hint = _extendpool(hint, first(_uninferred(_refpoolhint, values, pool)))
+        elseif col isa DictEncode && !all(ismissing, values)
+            hint = _dictionarypool(values, hint)
         end
         hints[j] = hint === nothing ? nothing : _PoolHint(hint, prefix)
     end
@@ -1712,6 +1714,8 @@ function _conformcolumn(
     growth=nothing,
     nullhint::String="",
 )
+    # DictEncode requests an encoding only when inferring the first schema.
+    expected.type isa AC.DictionaryType || (col = _dictsource(col))
     dictmismatch = nothing
     if expected.type isa AC.DictionaryType && written !== nothing
         conformed, dictmismatch =
