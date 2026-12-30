@@ -1719,7 +1719,7 @@ function _conformcolumn(
         _, data = _conformcolumn(
             name,
             _uninferred(_nothingasmissing, col)::AbstractVector,
-            _missinghint(poolhint),
+            _uninferred(_missinghint, poolhint),
             _withmissingnulls(expected),
             written;
             stringview,

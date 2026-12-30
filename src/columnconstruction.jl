@@ -4464,7 +4464,7 @@ function _nothingcolumnparts(name, v, retained, poolhint, metadata; refpools, kw
         name,
         _uninferred(_nothingasmissing, v)::AbstractVector;
         retained,
-        poolhint=_missinghint(poolhint),
+        poolhint=_uninferred(_missinghint, poolhint),
         metadata,
         refpools,
         kwargs...,
