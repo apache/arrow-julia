@@ -23,16 +23,16 @@
 
 ### Added
 
-- A column of matrices, or of arrays of any other dimension than 1, that all have one
-  size writes as `arrow.fixed_shape_tensor` and reads back as `Array{T,N}`s; it was an
-  error.
+- Same-size arrays with one element type write as `arrow.fixed_shape_tensor` and read
+  back as `Array{T,N}` rows. Elements must write without a label or nesting. Vectors
+  and array types with their own ArrowTypes mapping keep their existing representation.
 
 ### Fixed
 
-- `arrow.fixed_shape_tensor` columns with elements of Arrow type Null read, and a rewrite
-  of a tensor table whose batch holds only missing rows writes; both were errors.
-- `dictencode` no longer drops the metadata of a column of `UUID`s read from Arrow, which
-  it leaves unencoded.
+- Tensor columns with Null elements read correctly, as do zero-dimensional tensors
+  on Julia 1.10. Tensor tables can be rewritten even when a batch has only missing rows.
+- `dictencode` preserves the metadata of unencoded `UUID` columns read from Arrow,
+  including streams with no record batches.
 
 ## 3.0.0 - Unreleased
 

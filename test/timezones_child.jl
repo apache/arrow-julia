@@ -84,6 +84,19 @@ end
         @test eltype(t2.ts) == Union{Missing,Dnv}
         @test t2.ts[1] == zs[1]
         @test t2.ts[2] === missing
+
+        # A missing tensor cannot supply the zone, even as the entire first batch.
+        for batchsize in (1, 2)
+            Arrow.write(io, (ts=[missing, reshape(zs, 1, 2)],); batchsize)
+            tensors = Arrow.Table(take!(io)).ts
+            @test eltype(tensors) == Union{Missing,Matrix{Dnv}}
+            @test isequal(tensors, [missing, reshape(zs, 1, 2)])
+            @test_throws "column ts holds ZonedDateTime" Arrow.write(
+                IOBuffer(),
+                (ts=[fill(z, 1, 1) for z in mixed],);
+                batchsize,
+            )
+        end
     end
 
     @testset "scan filter compares a ZonedDateTime literal" begin

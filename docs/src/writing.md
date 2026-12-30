@@ -133,11 +133,13 @@ dictionary encoded when
 
 `dictencode=false` writes pooled and categorical columns, and dictionary columns read
 from Arrow, as plain values, for readers that refuse dictionaries such as DuckDB 1.5's
-`read_arrow`; an `Arrow.DictEncode` column stays encoded. A pooled column of `UUID`s, or
-one `dictencode` names, is written unencoded, because pyarrow cannot read a dictionary of
-`arrow.uuid` values; an `Arrow.DictEncode` of `UUID`s is an error that names the column.
-A dictionary of `UUID`s read from Arrow keeps its encoding unless `dictencode=false`.
-The same goes for a column of matrices or other arrays ([Matrices and other arrays](@ref)).
+`read_arrow`. An `Arrow.DictEncode` column stays encoded.
+
+Columns of `UUID`s and [fixed-shape tensors](@ref "Matrices and other arrays") write
+unencoded even when pooled or selected by `dictencode`. Pyarrow cannot read a dictionary
+of `arrow.uuid` or `arrow.fixed_shape_tensor` values, so wrapping either column in
+`Arrow.DictEncode` is an error that names the column. An existing dictionary read from
+Arrow keeps its encoding unless `dictencode=false`.
 
 ```@example writing
 using PooledArrays

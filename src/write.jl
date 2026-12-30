@@ -70,12 +70,11 @@ Keywords:
   other column, and a column name or a collection of names adds those.
   `false` writes pooled, categorical, and read dictionary columns as their
   values (DuckDB's `read_arrow` refuses dictionaries); `Arrow.DictEncode`
-  columns stay encoded. A pooled column of UUIDs, or one `dictencode` names,
-  is written unencoded, since pyarrow cannot read a dictionary of
-  `arrow.uuid` values; an `Arrow.DictEncode` of UUIDs is an error (matrices
-  and other arrays likewise), and a
-  dictionary of UUIDs read from Arrow keeps its encoding unless
-  `dictencode=false`.
+  columns stay encoded. UUID and fixed-shape tensor columns write unencoded
+  even when pooled or selected by `dictencode`. Pyarrow cannot read a dictionary
+  of `arrow.uuid` or `arrow.fixed_shape_tensor` values, so wrapping either column
+  in `Arrow.DictEncode` is an error. A dictionary read from Arrow keeps its
+  encoding unless `dictencode=false`.
 - `dictdeltas`: write the categories a dictionary gains in later partitions
   as delta dictionary batches (see [`Arrow.Writer`](@ref)).
 - `largelists`: declare 64-bit offsets (LargeUtf8, LargeBinary, LargeList).
@@ -549,6 +548,16 @@ Base.@nospecializeinfer function _writeparts!(w::Writer, @nospecialize(tbl))
     return nothing
 end
 
+# A column that dictencode leaves unencoded keeps its retained field, even
+# when the source has a schema but no record batches.
+function _encodecolumn(@nospecialize(col::AbstractVector), encoded, j)
+    encoded[j] && !(col isa DictEncode) && !_uninferred(_hasrefpool, col)::Bool ||
+        return col
+    _uninferred(_undictable, col)::Bool || return DictEncode(col)
+    encoded[j] = false
+    return col
+end
+
 function _writeempty!(w::Writer, @nospecialize(tbl), retained)
     sch = _uninferred(Tables.schema, tbl)
     (sch === nothing || sch.types === nothing) &&
@@ -556,8 +565,7 @@ function _writeempty!(w::Writer, @nospecialize(tbl), retained)
     names = collect(Symbol, sch.names)
     encoded = _dictencodeflags(names, w.dictencode)
     cols = AbstractVector[
-        encoded[j] ? DictEncode(Vector{T}()) : Vector{T}() for
-        (j, T) in enumerate(sch.types)
+        _encodecolumn(Vector{T}(), encoded, j) for (j, T) in enumerate(sch.types)
     ]
     return _writebatch!(
         w,
@@ -626,11 +634,7 @@ Base.@nospecializeinfer function _writepartition!(
     end
     encoded = _dictencodeflags(names, w.dictencode)
     for j in eachindex(columns)
-        col = columns[j]
-        if encoded[j] && !(col isa DictEncode) && !_uninferred(_hasrefpool, col)::Bool
-            # Written unencoded, a column read from Arrow keeps its field.
-            _undictable(col) ? (encoded[j] = false) : (col = DictEncode(col))
-        end
+        col = _encodecolumn(columns[j], encoded, j)
         # Inference from values sees the whole partition, not one batch.
         columns[j] = _uninferred(_narrowcolumn, String(names[j]), col)
     end
@@ -952,22 +956,23 @@ end
 # A column whose element type no Arrow type holds (`Any`, `Real`) narrowed
 # from all its values, so every batch writes the same type.
 function _narrowcolumn(name::String, @nospecialize(col::AbstractVector))
-    T = eltype(col)
+    T = _eltypeof(col)
     anylists = T === Any || (T <: AbstractVector && eltype(T) === Any)
     # A dictionary column infers its abstract value type from its pool.
     col isa DictEncode && return anylists ? DictEncode(_narrowlists(col.data, name)) : col
     anylists && (col = _narrowlists(col, name))
+    context = _WriterContext(name)
     narrowed = _uninferred(
         _narrowabstractcolumn,
         name,
         col,
-        _WriterContext(name),
+        context,
     )::Union{Nothing,AbstractVector}
     narrowed === nothing || (col = narrowed)
     T = Base.nonmissingtype(_eltypeof(col))
     _isarraytype(T) &&
-        _nestedkind(_WriterContext(name), T) === :tensor &&
-        return _uninferred(_tensorcolumn, col, name)
+        _nestedkind(context, T) === :tensor &&
+        return _uninferred(_tensorcolumn, col, name, context)
     return col
 end
 
@@ -1560,6 +1565,8 @@ _rowview(col::_TensorColumn, r) = _TensorColumn(
     _rowview(col.data, (firstindex(col.data) - 1) .+ r),
     col.shape,
     col.elements,
+    col.zone,
+    col.storage === nothing ? nothing : _uninferred(view, col.storage, :, r),
 )
 # A record batch that is exactly one of a chained column's arrays (one batch it
 # was read from, say) is that array.

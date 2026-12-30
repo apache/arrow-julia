@@ -34,6 +34,21 @@ Base.size(::FieldsArray) = (1, 2)
 Base.getindex(::FieldsArray, i::Int, j::Int) = j
 ArrowTypes.ArrowKind(::Type{FieldsArray}) = ArrowTypes.StructKind()
 
+# The storage type is inferred from the lowered values.
+struct TensorElement
+    value::Any
+end
+ArrowTypes.ArrowType(::Type{TensorElement}) = Any
+ArrowTypes.toarrow(x::TensorElement) = x.value
+
+struct OversizedTensor{T,N} <: AbstractArray{T,N} end
+Base.size(::OversizedTensor{T,N}) where {T,N} = ntuple(_ -> 1 << 16, N)
+Base.getindex(::OversizedTensor, ::Int...) = error("read an oversized array")
+
+struct TensorMatrix{K} <: AbstractMatrix{Int} end
+Base.size(::TensorMatrix) = (1, 2)
+Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
+
 @testset "tensor writes" begin
     AC = Arrow.AC
     bytesof(t; kw...) = take!(Arrow.write(IOBuffer(), t; kw...))
@@ -83,6 +98,10 @@ ArrowTypes.ArrowKind(::Type{FieldsArray}) = ArrowTypes.StructKind()
         @test f.children[1].name == "item" && !f.children[1].nullable
         _, d = Arrow._constructcolumn(:x, [A])
         @test AC.materialize(f.children[1], d.children[1]) == 1:6
+        # The array implementations need no inferred Union when the common
+        # element type and rank are already declared.
+        x = AbstractMatrix{Int}[TensorMatrix{i}() for i = 1:9]
+        @test Arrow.Table(bytesof((; x))).x == x
     end
 
     @testset "columns without an array declare the size zero" begin
@@ -105,6 +124,27 @@ ArrowTypes.ArrowKind(::Type{FieldsArray}) = ArrowTypes.StructKind()
         end
         @test Arrow.Table(bytesof((; x=[AbstractMatrix{Int}[tags...]]))).x == [["a", "b"]]
         @test Arrow.Table(bytesof((; x=[FieldsArray(1, 2)]))).x == [(a=1, b=2)]
+        mapped = Arrow.Table(bytesof((x=AbstractMatrix{Int}[tags...],); dictencode=true))
+        @test mapped.x isa Arrow.DictEncoded
+        @test mapped.x == ["a", "b"]
+    end
+
+    @testset "the element mapping must produce a flat field" begin
+        x = [missing, fill(TensorElement(42), 1, 2)]
+        for batchsize in (1, 2)
+            t = Arrow.Table(bytesof((; x); batchsize))
+            @test isequal(t.x, [missing, [42 42]])
+        end
+        nested = fill(TensorElement([1, 2]), 1, 2)
+        @test_throws "column x holds Matrix{TensorElement}" bytesof((x=[nested],))
+        mixed = [TensorElement(1) TensorElement([2])]
+        @test_throws "column x holds Matrix{TensorElement}" bytesof((x=[mixed],))
+        promoted = [TensorElement(Int8(1)) TensorElement(Int16(2))]
+        for batchsize in (1, 2)
+            t = Arrow.Table(bytesof((x=[missing, promoted],); batchsize))
+            @test t.x[2] isa Matrix{Int16}
+            @test isequal(t.x, [missing, [1 2]])
+        end
     end
 
     @testset "arrays are not dictionary-encoded" begin
@@ -129,6 +169,10 @@ ArrowTypes.ArrowKind(::Type{FieldsArray}) = ArrowTypes.StructKind()
                 @test f.metadata == fields[1].metadata
                 @test ("sensor" => "X") in f.metadata
             end
+            emptybytes = bytesof((x=empty(v),); colmetadata=Dict(:x => ["sensor" => "X"]))
+            stream = Arrow.Stream(emptybytes)
+            rewritten = fieldof(bytesof(stream; dictencode=true))
+            @test rewritten.metadata == fieldof(emptybytes).metadata
         end
     end
 
@@ -145,9 +189,33 @@ ArrowTypes.ArrowKind(::Type{FieldsArray}) = ArrowTypes.StructKind()
             )
         end
         @test isequal(collect(Arrow.Table(take!(io)).x), [A, missing, missing, 2A, missing])
+        Arrow.Writer(io) do w
+            Arrow.write(w, (; x=[A]))
+            Arrow.write(w, (; x=Union{Missing,Matrix{Any}}[missing]))
+        end
+        @test isequal(Arrow.Table(take!(io)).x, [A, missing])
+        for wrap in (identity, x -> [x])
+            Arrow.Writer(IOBuffer()) do w
+                Arrow.write(w, (x=wrap([["a" "b"]]),))
+                for m in ([:c :d], Any[:c :d], Any[:c "d"])
+                    @test_throws "column x" Arrow.write(w, (x=wrap([m]),))
+                end
+            end
+        end
     end
 
     @testset "errors name the column" begin
+        @test_throws "column x holds BigInt" bytesof((x=[fill(big(2), 1, 2)],))
+        # 2^32 elements, and a product that wraps even in Int128.
+        for a in (OversizedTensor{Any,2}(), OversizedTensor{Int,8}())
+            @test_throws "column x holds arrays of size" bytesof((x=[a],))
+        end
+        emptyfield = fieldof(bytesof((x=Matrix{Int}[],)))
+        meta = collect(emptyfield.metadata)
+        meta[2] = "ARROW:extension:metadata" => "{\"shape\":[65536,65536,65536,65536]}"
+        @test Arrow._tensorshape(
+            AC.Field("x", emptyfield.type; metadata=meta, children=emptyfield.children),
+        ) === nothing
         @test_throws "column x holds arrays of different sizes ((2, 3), then (3, 2) at position 3)" bytesof((;
             x=[A, missing, collect(A')],
         ))

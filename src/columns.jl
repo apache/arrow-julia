@@ -2558,12 +2558,24 @@ function _tensorshape(f::AC.Field)
     perm = _jsonints(ext[2], "permutation")
     perm = perm === nothing ? collect(1:length(shape)) : perm .+ 1
     (
-        all(>=(0), shape) &&
         length(perm) == length(shape) &&
         isperm(perm) &&
-        prod(shape; init=1) == f.type.listsize
+        _tensorwidth(shape) == f.type.listsize
     ) || return nothing
     return (Tuple(shape), Tuple(perm))
+end
+
+# A fixed-size list has a signed 32-bit width. Check before multiplying:
+# even a product wider than the machine word can wrap to a valid width.
+function _tensorwidth(shape)
+    all(>=(0), shape) || return nothing
+    0 in shape && return 0
+    w = 1
+    for n in shape
+        n <= typemax(Int32) ÷ w || return nothing
+        w *= n
+    end
+    return w
 end
 
 # Whether field `f` can hold a tensor's elements: a flat one without a label.
