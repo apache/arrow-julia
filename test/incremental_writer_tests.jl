@@ -339,6 +339,20 @@ batchkinds(bytes) = [
         close(w)
     end
 
+    @testset "a later DictEncode cannot change a plain field" begin
+        io = IOBuffer()
+        Arrow.Writer(io; batchsize=1) do w
+            Arrow.write(w, (x=["a"],))
+            @test_throws ArgumentError Arrow.write(w, (x=Arrow.DictEncode([1]),))
+            Arrow.write(w, (x=Arrow.DictEncode(["b"]),))
+            c = CategoricalArrays.categorical([missing, "c"])
+            Arrow.write(w, (x=Arrow.DictEncode(c),))
+        end
+        t = Arrow.Table(take!(io))
+        @test only(getfield(t, :schema).fields).type isa AC.Utf8Type
+        @test isequal(t.x, ["a", "b", missing, "c"])
+    end
+
     @testset "later tables widen losslessly" begin
         for file in (true, false)
             io = IOBuffer()

@@ -194,6 +194,8 @@ end
         categorical(["a", missing, "b"]),
         categorical(Union{Missing,String}["a", "b"]),
         categorical([3, 1, 3]),
+        categorical(Real[1, 2.5]),
+        categorical(Union{Missing,Int32}[missing, 3, missing]),
         view(categorical(["a", "b", "a"]; ordered=true), 2:3),
         categorical(String[]),
         categorical(Union{Missing,String}[missing, missing]),
@@ -210,7 +212,9 @@ end
         @test f.nullable == (Missing <: eltype(c))
         @test isequal(t.x, values)
         @test DataAPI.levels(t.x) == DataAPI.unwrap.(levels(c))
-        @test isequal(Arrow.Table(bytes((x=c,); batchsize=1, dictencode=false)).x, values)
+        plain = Arrow.Table(bytes((x=c,); batchsize=1, dictencode=false))
+        @test eltype(plain.x) === eltype(t.x)
+        @test isequal(plain.x, values)
     end
 
     # The first empty pool fixes the type. Later empty partitions can add levels.
@@ -220,6 +224,27 @@ end
     t = Arrow.Table(bytes(Tables.partitioner((initial, rows, extra))))
     @test t.x == ["a"]
     @test DataAPI.levels(t.x) == ["a", "b"]
+
+    # Without a level type the column can only supply nulls, not a dictionary type.
+    untyped = categorical([missing])
+    @test eltype(Arrow.Table(bytes((x=untyped,))).x) === Missing
+    nulls = (x=Arrow.DictEncode(untyped),)
+    err = @test_throws ArgumentError bytes(nulls)
+    @test occursin("cannot infer a dictionary value type", err.value.msg)
+    for first in ((x=["a"],), rows)
+        t = Arrow.Table(bytes(Tables.partitioner((first, nulls))))
+        @test isequal(t.x, ["a", missing])
+    end
+
+    # Unused levels are written too, so they must pass UTF-8 validation.
+    bad = categorical(["a"]; levels=["a", "\xff"])
+    err = @test_throws ArgumentError bytes((x=Arrow.DictEncode(bad),))
+    @test occursin("UTF-8", err.value.msg)
+
+    # Inferring the value type from the pool must not box each row.
+    many = (x=Arrow.DictEncode(categorical(repeat(["a", missing], 50_000))),)
+    bytes(many; ntasks=1)
+    @test (@allocations bytes(many; ntasks=1)) < 50_000
 end
 
 @noinline function retainedscan()

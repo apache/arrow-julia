@@ -482,8 +482,16 @@ end
     @test t.w == ["b", "a", "b"]
     # A view keeps the whole pool, including the unused "b".
     @test pool(Arrow.DictEncode(view(p, 1:2))) == ["b", "a", "z"]
+    matrix = PooledArray(["a" "b"; "a" "c"])
+    @test pool(Arrow.DictEncode(view(matrix, :, 1))) == ["a", "b", "c"]
     @test pool(Arrow.DictEncode(m)) == ["a"]
     @test pool(Arrow.DictEncode(w)) == ["c", "b", "a"]
+    # A batch view of this column has no DataAPI methods of its own.
+    for col in (w, Arrow.DictEncode(w))
+        t = Arrow.Table(Arrow.tobuffer((; col); batchsize=1))
+        @test DataAPI.levels(t.col) == ["c", "b", "a"]
+        @test t.col == ["b", "a", "b"]
+    end
     for x in (PooledArray(String[]), CompatWrappedVector(UInt32[], String[]))
         t = Arrow.Table(Arrow.tobuffer((; x=Arrow.DictEncode(x))))
         @test isempty(t.x)

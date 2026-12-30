@@ -27,14 +27,17 @@
 
 Wrap a column to write it dictionary encoded: each distinct value is stored once, in the
 dictionary, and each row as an index into it. A column with a `DataAPI.refpool`
-keeps its pool order and unused entries. A wrapped column stays encoded with
-`dictencode=false`.
+keeps its pool order and unused entries. The wrapper overrides `dictencode=false`
+when inferring the schema. Later writes to an [`Arrow.Writer`](@ref) keep the
+first table's encoding.
 """
 struct DictEncode{T,V<:AbstractVector{T}} <: AbstractVector{T}
     data::V
 end
 Base.size(d::DictEncode) = size(d.data)
 Base.getindex(d::DictEncode, i::Int) = d.data[i]
+_dictsource(x::DictEncode) = x.data
+_dictsource(x) = x
 
 include("columnconstruction.jl")
 
@@ -936,9 +939,10 @@ function _partitionhints(w::Writer, columns, own)
             retainedown !== nothing ? length(retainedown) : 0
         col = columns[j]
         values = _dictsource(col)
-        if _hasrefpool(values) &&
+        pool = _refpool(values)
+        if pool !== nothing &&
            (w.st === nothing || (w.schema::AC.Schema).fields[j].type isa AC.DictionaryType)
-            hint = _extendpool(hint, first(_uninferred(_refpoolhint, values)))
+            hint = _extendpool(hint, first(_uninferred(_refpoolhint, values, pool)))
         elseif col isa DictEncode && !all(ismissing, values)
             hint = _dictionarypool(values, hint)
         end
@@ -1710,6 +1714,8 @@ function _conformcolumn(
     growth=nothing,
     nullhint::String="",
 )
+    # DictEncode requests an encoding only when inferring the first schema.
+    expected.type isa AC.DictionaryType || (col = _dictsource(col))
     dictmismatch = nothing
     if expected.type isa AC.DictionaryType && written !== nothing
         conformed, dictmismatch =
