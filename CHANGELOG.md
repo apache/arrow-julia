@@ -19,6 +19,19 @@
 
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A `Union{Nothing,T}` column writes as a nullable `T` column when the layout supports
+  it. Readers such as pyarrow, pandas, Polars, and DuckDB can read it wherever they
+  support nullable `T`. The field metadata `JULIA:null = nothing` restores `nothing`
+  on read. Strings now read as `DataString`s by default. Arrow.jl 3.0 and older read
+  these nulls as `missing`. Map keys and values whose layout is Union or Null keep
+  the dense union. To allow both `nothing` and `missing` in an `Arrow.Writer`, declare
+  both in the first table's element type. Files with the old layout read as before,
+  and appending to a stream written by Arrow.jl 3.0 preserves its union.
+
 ## 3.0.0 - Unreleased
 
 Arrow.jl 3.0 is a new implementation of the reader, the writer, and the C data

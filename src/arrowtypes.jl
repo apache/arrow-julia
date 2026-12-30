@@ -72,6 +72,80 @@ function _arrowtypesextension(f::AC.Field)
     return String(name), String(metadata)
 end
 
+# --- `nothing` as null ------------------------------------------------------------
+#
+# A `Union{Nothing,T}` column writes as a nullable `T` column, so every Arrow
+# reader sees a plain column, and its field's metadata says that its nulls are
+# `nothing`. It is a key of its own, not an extension name, so that `T` keeps
+# its own extension label.
+
+const _NULL_KEY = "JULIA:null"
+const _NULL_NOTHING = "nothing"
+
+# The label needs a validity buffer. A dictionary has one for its indices,
+# but a union or Null pool can hold `nothing` as a category in its own right.
+function _nothinglayout(f::AC.Field)
+    t = f.type
+    t isa AC.RunEndEncodedType && return _nothinglayout(last(f.children))
+    t isa AC.DictionaryType && (t = t.valuetype)
+    return !(t isa Union{AC.UnionType,AC.RunEndEncodedType,AC.NullType})
+end
+
+"Whether the nulls of field `f` are Julia's `nothing`."
+function _nullsarenothing(f::AC.Field)
+    f.type isa AC.RunEndEncodedType &&
+        return length(f.children) == 2 && _nullsarenothing(f.children[2])
+    return f.metadata !== nothing &&
+           f.nullable &&
+           _nothinglayout(f) &&
+           _fieldmetavalue(f, _NULL_KEY) == _NULL_NOTHING
+end
+
+# Field `f` without the label: its nulls read as `missing`.
+_withmissingnulls(f::AC.Field; nullable=f.nullable) = _relabelnulls(f, false, nullable)
+# Field `f` with the label: its nulls are `nothing`. Nullable even when no value
+# it was built from is null: the label means nothing on another field.
+_withnothingnulls(f::AC.Field, retained=nothing) = _relabelnulls(f, true, true, retained)
+
+function _relabelnulls(f::AC.Field, label::Bool, nullable::Bool, retained=nothing)
+    children = f.children
+    if f.type isa AC.RunEndEncodedType
+        # Only the values carry nulls, independently of the parent field.
+        original = retained === nothing ? nothing : retained.children[2]
+        values = children[2]
+        child = _relabelnulls(values, label, label || values.nullable, original)
+        return AC.Field(
+            f.name,
+            f.type;
+            f.nullable,
+            f.metadata,
+            children=[children[1], child],
+        )
+    end
+    if retained !== nothing && AC.typeequal(f.type, retained.type)
+        # Restore the original order, including the position of JULIA:null.
+        return AC.Field(f.name, f.type, nullable, retained.metadata, children)
+    end
+    pairs = Pair{String,String}[]
+    f.metadata === nothing ||
+        append!(pairs, kv for kv in f.metadata if first(kv) != _NULL_KEY)
+    label && push!(pairs, _NULL_KEY => _NULL_NOTHING)
+    return AC.Field(
+        f.name,
+        f.type;
+        nullable,
+        metadata=(isempty(pairs) ? nothing : pairs),
+        children,
+    )
+end
+
+# Element type `T` of a column of missing values, with `nothing` for them.
+_nothingtype(::Type{Any}) = Any
+_nothingtype(T::Type) = Union{Nothing,Base.nonmissingtype(T)}
+# Element type `T` of field `f`'s column without its nulls.
+_nonnulltype(f::AC.Field, T::Type) =
+    _nullsarenothing(f) ? Base.nonnothingtype(T) : Base.nonmissingtype(T)
+
 # ---------------------------------------------------------------------------
 # Mappings the facade owns, consulted before ArrowTypes.jl's hooks: canonical
 # Arrow extension types, and Julia types ArrowTypes.jl gives no Arrow
@@ -902,7 +976,7 @@ function _arrowtypesstoragebasetype(ctx::_ArrowTypesContext, f::AC.Field)
     end
     if t isa AC.RunEndEncodedType
         length(f.children) == 2 || return Any
-        return Base.nonmissingtype(_arrowtypeslogicaleltype(ctx, f.children[2]))
+        return _nonnulltype(f.children[2], _arrowtypeslogicaleltype(ctx, f.children[2]))
     end
     if t isa Union{AC.ListType,AC.ListViewType}
         length(f.children) == 1 || return Vector{Any}
@@ -1071,7 +1145,8 @@ function _arrowtypeslogicaleltype(ctx::_ArrowTypesContext, f::AC.Field)
         storage === nothing && (storage = _arrowtypesstoragebasetype(ctx, f))
         nullable =
             target === nothing ? f.nullable : _arrowtypeslogicalnullable(ctx, f, target)
-        _withmissingtype(target === nothing ? storage : target, nullable)
+        T = _withmissingtype(target === nothing ? storage : target, nullable)
+        _nullsarenothing(f) ? _nothingtype(T) : T
     end
 end
 
@@ -1081,6 +1156,8 @@ function _arrowtypespubliceltype(ctx::_ArrowTypesContext, f::AC.Field)
     cached = get(ctx.publictypes, f, nothing)
     cached === nothing || return cached
     return _memoized!(ctx.publictypes, f, ctx.budget, "ArrowTypes public-type cache") do
+        _nullsarenothing(f) &&
+            return _nothingtype(_arrowtypespubliceltype(ctx, _withmissingnulls(f)))
         _, target, storage = _arrowtypestarget(ctx, f)
         if target !== nothing
             nullable =
@@ -1219,6 +1296,8 @@ function _arrowtypesnestedvalue(
     extension_shape::Bool,
     rawdomain::Bool=false,
 )
+    # The rows' public parts hold `nothing` already, the raw ones a null.
+    (x === missing || x === nothing) && _nullsarenothing(f) && return nothing
     # Indexing instead of destructuring: per-value callers must not box
     # iteration-state tuples beside every row.
     target = _arrowtypestarget(ctx, f)[2]
@@ -1398,7 +1477,7 @@ function _arrowtypesstoragevalue(
             tgt = _arrowtypestarget(ctx, f)
             NT =
                 tgt[2] !== nothing ? tgt[3] :
-                tgt[1] === false ? Base.nonmissingtype(_arrowtypeslogicaleltype(ctx, f)) :
+                tgt[1] === false ? _nonnulltype(f, _arrowtypeslogicaleltype(ctx, f)) :
                 _arrowtypesstoragebasetype(ctx, f)
             if NT <: NamedTuple
                 _chargevector!(
@@ -1482,7 +1561,7 @@ function _arrowtypesstoragevalue(
             tgt = _arrowtypestarget(ctx, f)
             D =
                 tgt[2] !== nothing ? tgt[3] :
-                tgt[1] === false ? Base.nonmissingtype(_arrowtypeslogicaleltype(ctx, f)) :
+                tgt[1] === false ? _nonnulltype(f, _arrowtypeslogicaleltype(ctx, f)) :
                 _arrowtypesstoragebasetype(ctx, f)
             if D <: Dict
                 _chargedict!(

@@ -2017,7 +2017,7 @@ end
     same =
         SameStorage[ArrowTypesTestID(1), ArrowTypesTestAlternateID(2), ArrowTypesTestID(3)]
     mixed = Mixed[missing, ArrowTypesTestID(4), "five"]
-    nothingmixed = Union{Nothing,String}[nothing, "six", nothing]
+    nothingmixed = Union{Nothing,Int,String}[nothing, "six", 7]
     nested =
         [Mixed[missing, ArrowTypesTestID(7), "eight"], Mixed[ArrowTypesTestID(9)], Mixed[]]
 

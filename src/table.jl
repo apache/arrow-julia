@@ -907,7 +907,12 @@ end
 # composite container, where each leaf value lands inside an `Any`-shaped
 # row and must convert AS it is read — a built union row cannot recover its
 # branch afterward, so leaf conversion cannot run as a post-pass.
+# So does a null that stands for `nothing`: a root column's are replaced last.
 function _publicvalue(f::AC.Field, d::AC.ArrayData, i::Int64, budget, convertleaf::Bool)
+    x = _publicornull(f, d, i, budget, convertleaf)
+    return convertleaf && x === missing && _nullsarenothing(f) ? nothing : x
+end
+function _publicornull(f::AC.Field, d::AC.ArrayData, i::Int64, budget, convertleaf::Bool)
     t = f.type
     if t isa AC.DictionaryType
         AC.isvalid_at(d, i) || return missing
@@ -1263,6 +1268,8 @@ function _facadecolumn(
     parts::Vector,
     arrowtypes::_ArrowTypesContext=_ArrowTypesContext(),
 )
+    _nullsarenothing(f) &&
+        return _nothingcolumn(_facadecolumn(_withmissingnulls(f), parts, arrowtypes))
     budget = arrowtypes.budget
     if isempty(parts)
         T =
@@ -1311,11 +1318,13 @@ function _buildcolumns(
         f = fields[i]
         _viewable(f) || continue
         if _isstringlayout(f.type)
+            labelled = _nullsarenothing(f)
+            labelled && (f = _withmissingnulls(f))
             datas = _columndatas(batches, i)
             T = _vieweltype(f, datas, views)
             b = _stringbuild(T, datas, views.budget, rows)
             if lazy
-                cols[p] = _PendingStrings{T}(b, ntasks)
+                cols[p] = _PendingStrings{labelled ? _nothingtype(T) : T}(b, ntasks)
                 continue
             end
             builds[p] = _allocate!(b)
@@ -1336,7 +1345,8 @@ function _buildcolumns(
     for (p, i) in enumerate(idxs)
         b = builds[p]
         if b !== nothing
-            cols[p] = _finishbuild(b)
+            col = _finishbuild(b)
+            cols[p] = _nullsarenothing(fields[i]) ? _nothingcolumn(col) : col
         elseif !isassigned(cols, p)
             cols[p] = _facadebatchcolumn(fields[i], batches, i, arrowtypes)
         end
@@ -1926,7 +1936,11 @@ _retainedsnapshotpool(f::AC.Field, dictionary, arrowtypes::_ArrowTypesContext) =
 #     child domains.
 # Missing in the declared type never changes keep/drop (the rule tests
 # `D <: Union{T,Missing}`), so nullability wraps are cosmetic.
+# Nulls that stand for `nothing` are `missing` in the storage domain only.
 function _declaredeltype(f::AC.Field, converted::Bool=true)
+    converted &&
+        _nullsarenothing(f) &&
+        return _nothingtype(_declaredeltype(_withmissingnulls(f), true))
     t = f.type
     if t isa AC.RunEndEncodedType && length(f.children) == 2
         return _declaredeltype(f.children[2], converted)

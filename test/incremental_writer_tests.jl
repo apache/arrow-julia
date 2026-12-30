@@ -816,8 +816,9 @@ batchkinds(bytes) = [
     @testset "a labelled Null child holds a value, not a missing value" begin
         # An unlabelled union keeps later missing values in a nullable child;
         # its `JuliaLang.Nothing` child holds `nothing`.
-        U = Union{Missing,Nothing,Int}
-        tables = [(x=Union{Nothing,Int}[nothing, 1],), (x=U[missing, 2],), (x=[missing],)]
+        U = Union{Missing,Nothing,Int,String}
+        tables =
+            [(x=Union{Nothing,Int,String}[nothing, 1],), (x=U[missing, 2],), (x=[missing],)]
         bytes, errs = writetables(tables)
         @test all(isnothing, errs)
         @test isequal(collect(Arrow.Table(bytes).x), U[nothing, 1, missing, 2, missing])
@@ -829,6 +830,17 @@ batchkinds(bytes) = [
         Arrow.write(path, tables[1]; file=false)
         @test refused((@test_throws ArgumentError Arrow.append(path, tables[2])).value, :x)
         @test isequal(collect(Arrow.Table(path).x), [nothing, 1])
+        # A `Union{Nothing,Int}` column's nulls are its `nothing`s, so it takes no
+        # missing values, unless its first table declares them.
+        tables[1] = (x=Union{Nothing,Int}[nothing, 1],)
+        tables[2] = (x=Union{Missing,Nothing,Int}[missing, 2],)
+        bytes, errs = writetables(tables)
+        @test errs[1] === nothing && all(e -> refused(e, :x), errs[2:3])
+        @test isequal(collect(Arrow.Table(bytes).x), [nothing, 1])
+        tables[1] = (x=Union{Missing,Nothing,Int}[nothing, 1],)
+        bytes, errs = writetables(tables)
+        @test all(isnothing, errs)
+        @test isequal(collect(Arrow.Table(bytes).x), [nothing, 1, missing, 2, missing])
         # Every child of a labelled union holds a value: a later missing value
         # needs the Null child a first table with missing values declares.
         for values in
