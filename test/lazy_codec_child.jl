@@ -20,8 +20,8 @@ using Arrow
 const lib = Arrow.CLZ4.liblz4
 const input = read(joinpath(@__DIR__, "fixtures2x", "mixed-two-partitions-lz4.arrowbytes"))
 
-# Hold the lock until both tasks are waiting in dlopen, then load liblz4
-# ourselves. This forces the race even on one thread.
+# Make both paths wait in dlopen, even on one thread. A third task must
+# load liblz4 so neither path can win the race and mask a missing guard.
 reader, writer, waited = lock(lib.lock) do
     r = Threads.@spawn Arrow.Table(input; select=[:ints], ntasks=1).ints
     w = Threads.@spawn Arrow.tobuffer((x=collect(1:1000),); compress=:lz4, ntasks=1)
@@ -30,10 +30,13 @@ reader, writer, waited = lock(lib.lock) do
     ready() = bothwaiting() || istaskdone(r) || istaskdone(w)
     timedwait(ready, 120) === :ok || error("timed out waiting for liblz4")
     blocked = bothwaiting()
-    Arrow.Libdl.dlopen(lib)
+    Base.Libc.Libdl.dlopen(lib)
     return r, w, blocked
 end
 
 @assert fetch(reader) == repeat(1:5, 2)
 @assert Arrow.Table(fetch(writer)).x == 1:1000
 @assert waited "expected both tasks to wait for liblz4"
+
+# The writer checks every buffer. A warm check should not box the handle.
+@assert minimum(@allocated(Arrow._load_lz4()) for _ = 1:3) == 0

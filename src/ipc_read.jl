@@ -928,12 +928,13 @@ const CODEC_NONE = Int8(-1)
 const CODEC_LZ4_FRAME = Int8(0)   # Meta.CompressionType.LZ4_FRAME
 const CODEC_ZSTD = Int8(1)        # Meta.CompressionType.ZSTD
 
-# On Julia 1.11 and 1.12, `dlopen` can return a null handle to a task that
-# waited for another task to load liblz4 (JuliaLang/julia#60381). Let `dlopen`
-# finish the load and ignore its result: the first `ccall` then gets the loaded handle.
+# On Julia 1.11 and 1.12, a waiter in dlopen can return its stale null handle
+# (JuliaLang/julia#60381). Finish the load before the first ccall, which then
+# reads the published handle. Calling dlopen on every buffer would box it.
 function _load_lz4()
-    @static if v"1.11-" <= VERSION < v"1.13-" && CLZ4.liblz4 isa Libdl.LazyLibrary
-        Libdl.dlopen(CLZ4.liblz4)
+    @static if v"1.11-" <= VERSION < v"1.13-" && CLZ4.liblz4 isa Base.Libc.Libdl.LazyLibrary
+        lib = CLZ4.liblz4
+        (@atomic :acquire lib.handle) == C_NULL && Base.Libc.Libdl.dlopen(lib)
     end
     return nothing
 end

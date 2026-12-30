@@ -361,7 +361,7 @@ end
 end
 
 # Limit the test to the affected versions because it relies on ReentrantLock internals.
-if v"1.11-" <= VERSION < v"1.13-" && Arrow.CLZ4.liblz4 isa Arrow.Libdl.LazyLibrary
+if v"1.11-" <= VERSION < v"1.13-" && Arrow.CLZ4.liblz4 isa Base.Libc.Libdl.LazyLibrary
     @testset "concurrent first LZ4 read and write" begin
         child = joinpath(@__DIR__, "lazy_codec_child.jl")
         cmd = `$(Base.julia_cmd()) --startup-file=no --threads=$(Threads.nthreads())

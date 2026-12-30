@@ -52,7 +52,6 @@ import UUIDs
 import CodecLz4
 import CodecZstd
 import TranscodingStreams
-import Base.Libc: Libdl
 using CodecLz4: LZ4FrameCompressor
 
 const CLZ4 = CodecLz4
