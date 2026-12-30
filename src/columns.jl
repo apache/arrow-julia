@@ -1553,14 +1553,16 @@ is a fixed-shape tensor. List views of nested values, structs with duplicate
 or more than 64 field names, and layouts nested more than 8 deep also keep
 the materializing path.
 """
-_viewable(f::AC.Field) =
-    _tensorshape(f) !== nothing || (
-        (
-            _arrowtypesextension(f) === nothing ||
-            _storagelabel(f) ||
-            (f.type isa AC.DictionaryType && f.type.values === nothing)
-        ) && _viewablelayout(f)
-    )
+function _viewable(f::AC.Field)
+    _tensorshape(f) === nothing || return true
+    # IPC stores a dictionary's label on the index field, but it describes
+    # the pool. The indices themselves still read as a view.
+    _arrowtypesextension(f) === nothing ||
+        (f.type isa AC.DictionaryType && f.type.values === nothing) ||
+        _storagelabel(f) ||
+        return false
+    return _viewablelayout(f)
+end
 
 # Whether `f` carries an extension label that reads as its storage: a quiet
 # canonical label (`arrow.json`, `arrow.opaque`), or a label the facade does
@@ -1844,21 +1846,11 @@ false: the values of nested rows and run-end columns copy them, so a copy of
 a row (`copy(table)`, `DataFrame(table)`) owns its strings without copying
 each one.
 """
-function _viewcolumn(f::AC.Field, datas::AbstractVector{AC.ArrayData}, ctx::_ViewContext)
-    if ctx.labels !== nothing && _hasarrowtypesextension(f) && isempty(ctx.labels.slots)
-        ctx = _ViewContext(ctx, _LabelContext(ctx.labels.arrowtypes, ctx.labels.lock))
-        new = Set{String}()
-        foreach(d -> _planlabels!(ctx, f, d, nothing, new), datas)
-        _convertlabels!(ctx)
-    end
-    return _viewcolumn(f, datas, ctx, _vieweltype(f, datas, ctx))
-end
-
 function _viewcolumn(
     f::AC.Field,
     datas::AbstractVector{AC.ArrayData},
     ctx::_ViewContext,
-    T::Type;
+    T::Type=_vieweltype(f, datas, ctx);
     source::Bool=true,
 )
     if length(datas) == 1
@@ -2289,8 +2281,7 @@ function _childcolumn(
     @nospecialize(E::Type)
 )
     col = _viewcolumn(f, AC.ArrayData[d], ctx, E; source=false)
-    C = _columntype(E)
-    return _storedas(C, col, ctx.budget)
+    return _storedas(_columntype(E), col, ctx.budget)
 end
 _storedas(::Type{C}, col, budget) where {C} = col isa C ? col : _storeas(C, col, budget)
 
@@ -2692,19 +2683,18 @@ end
 
 # IPC stores a dictionary value's label on its index field. C data can
 # instead give the values their own field metadata.
-_poolfield(f, t) =
-    _arrowtypesextension(f) === nothing ? AC.dictvaluefield(f, t) :
-    _arrowtypesdictvaluefield(f, t; retainmetadata=true, nullable=false)
+_poolfield(f, t) = _arrowtypesdictvaluefield(f, t; retainmetadata=true, nullable=false)
 
 _labelled(::AC.Field, ::Nothing) = false
-function _labelled(f::AC.Field, ctx::_ViewContext)
+_labelled(f::AC.Field, ctx::_ViewContext) = _labeltarget(f, ctx) !== nothing
+function _labeltarget(f::AC.Field, ctx::_ViewContext)
     labels = ctx.labels
     (
         labels === nothing ||
         _arrowtypesextension(f) === nothing ||
         (f.type isa AC.DictionaryType && f.type.values === nothing)
-    ) && return false
-    return @lock labels.lock _arrowtypestarget(labels.arrowtypes, f)[2] !== nothing
+    ) && return nothing
+    return @lock labels.lock _arrowtypestarget(labels.arrowtypes, f)[2]
 end
 
 function _livemask(f, d, ctx)
@@ -2750,32 +2740,22 @@ function _planlabels!(
             slot.live = live === nothing ? nothing : (slot.live .|= live)
         end
     end
-    if t isa AC.DictionaryType && !_labelled(f, ctx)
+    target = _labeltarget(f, ctx)
+    if target === Symbol
+        arrowtypes = ctx.labels.arrowtypes
+        _arrowtypesutf8storage(arrowtypes, f) ||
+            throw(ValidationError("field $(f.name) has non-string Symbol storage"))
+        stored = _viewcolumn(f, [d], _ViewContext(String, ctx.budget))
+        return _checknewsymbols(arrowtypes, f, stored; nested, new, live)
+    end
+    target === nothing || (convert = false)
+    if t isa AC.DictionaryType
         dict = d.dictionary::AC.ArrayData
-        # A column's own dictionary keeps every level, unused ones included. Under
-        # a parent, a pool can hold a placeholder for null rows.
+        # Even when C data labels the index field, its children belong to
+        # the pool. Keep all levels at the top level. A nested dictionary
+        # can hold placeholders for null rows.
         codes = nested ? _livecodes(t, d, live, ctx.budget) : nothing
         return _planlabels!(ctx, _poolfield(f, t), dict, codes, new; convert, nested)
-    end
-    if _labelled(f, ctx)
-        labels = ctx.labels
-        target = @lock labels.lock _arrowtypestarget(labels.arrowtypes, f)[2]
-        if target === Symbol
-            utf8 = @lock labels.lock _arrowtypesutf8storage(labels.arrowtypes, f)
-            utf8 || throw(ValidationError("field $(f.name) has non-string Symbol storage"))
-            stored =
-                _viewcolumn(_withoutownextension(f), [d], _ViewContext(String, ctx.budget))
-            @lock labels.lock _checknewsymbols(
-                labels.arrowtypes,
-                f,
-                stored;
-                nested,
-                new,
-                live,
-            )
-            return
-        end
-        convert = false
     end
     for (k, c) in enumerate(f.children)
         _hasarrowtypesextension(c) || continue
@@ -2912,12 +2892,12 @@ function _liftablefield(f::AC.Field, arrowtypes::_ArrowTypesContext, depth=0)
                all(c -> _liftablefield(c, arrowtypes, depth + 1), f.children)
     end
     f.type isa AC.NullType && return !haslabel
-    f.type isa AC.DictionaryType && return false
-    isempty(f.children) && _viewablelayout(f) || return false
+    isempty(f.children) || return false
+    f.type isa AC.IntervalType && return f.type.unit == AC.YEAR_MONTH
     # A string hook other than `Symbol`'s allocates what it likes per value.
     _isstringlayout(f.type) &&
         return (!haslabel || target === Symbol) && _arrowtypesutf8storage(arrowtypes, f)
-    f.type isa Union{
+    return f.type isa Union{
         AC.IntType,
         AC.FloatType,
         AC.BoolType,
@@ -2926,10 +2906,7 @@ function _liftablefield(f::AC.Field, arrowtypes::_ArrowTypesContext, depth=0)
         AC.TimestampType,
         AC.DurationType,
         AC.FixedSizeBinaryType,
-    } || return false
-    return f.type isa AC.TimestampType ||
-           _viewbasetype(_withoutownextension(f), _ViewContext()) ===
-           _arrowtypesprimitivebasetype(f)
+    }
 end
 
 # A concrete type, or a tuple type that is abstract only because some of its
@@ -2992,20 +2969,23 @@ _liftstruct(::Type{T}, names, x::Tuple) where {T<:Union{Tuple,NamedTuple}} =
 _liftstruct(::Type{T}, names, x::Tuple) where {T} = _fromarrowstruct(T, names, x)
 
 function _liftleaves(f::AC.Field, d, rows, arrowtypes)
-    ctx = _ViewContext(String, arrowtypes.budget)
-    stored = _viewcolumn(_withoutownextension(f), [d], ctx)
+    budget = arrowtypes.budget
     target = _arrowtypestarget(arrowtypes, f)[2]
     S = _arrowtypesprimitivebasetype(f)
-    budget = arrowtypes.budget
+    # Hooks take year-month intervals as the stored Int32 month count.
+    stored = if f.type isa AC.IntervalType
+        T = f.nullable || AC.nullcount(d) > 0 ? Union{Missing,Int32} : Int32
+        _primitive(T, Int32, Nothing, d, budget)
+    else
+        _viewcolumn(f, [d], _ViewContext(String, budget))
+    end
     if target === nothing
         # Unlabelled fields already have the hook's storage type, except
-        # timestamps. Keep the typed column when no rows need gathering.
-        if !(f.type isa AC.TimestampType) &&
-           rows isa AbstractUnitRange &&
-           length(rows) == length(stored)
-            return stored
-        end
-        return _uninferred(_lifthooks, _asstored, S, S, f.type, stored, rows, budget)
+        # timestamps. The struct loop can gather the selected rows directly.
+        f.type isa AC.TimestampType &&
+            return _uninferred(_lifthooks, _asstored, S, S, f.type, stored, rows, budget)
+        rows isa AbstractUnitRange && length(rows) == length(stored) && return stored
+        return view(stored, rows)
     end
     target === Symbol && return _uninferred(_liftsymbols, f, stored, rows, arrowtypes)
     facade = _facadejuliatype(first(_arrowtypesextension(f)), S) === target

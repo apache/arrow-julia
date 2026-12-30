@@ -1774,12 +1774,22 @@ end
 One decoded batch column of a scan, in the public domain: the view a full
 read gives, or the materialized column.
 """
-function _scanbatchcolumn(f::AC.Field, d::AC.ArrayData, ctx::_ScanContext)
-    _viewable(f) && return _viewcolumn(f, AC.ArrayData[d], ctx.views)
-    return @lock ctx.lock begin
-        _planlabels!(ctx.views, f, d, nothing, Set{String}(); convert=false)
-        _facadesinglecolumn(f, d, ctx.arrowtypes)
+function _scanbatchcolumn(f::AC.Field, d::AC.ArrayData, ctx::_ScanContext; windowed=false)
+    views = ctx.views
+    viewable = _viewable(f)
+    if windowed && _hasarrowtypesextension(f)
+        # Only this batch is known to be needed. Share whole dictionary pools,
+        # but plan partial children locally (later rows can use other slots).
+        if viewable && f.type isa DictionaryType
+            _planpools!(views, _poolfield(f, f.type), (d.dictionary,))
+        else
+            views = _ViewContext(views, _LabelContext(ctx.arrowtypes, ctx.lock))
+            _planlabels!(views, f, d, nothing, Set{String}(); convert=viewable)
+            _convertlabels!(views)
+        end
     end
+    viewable && return _viewcolumn(f, AC.ArrayData[d], views)
+    return @lock ctx.lock _facadesinglecolumn(f, d, ctx.arrowtypes)
 end
 
 # Rows `rows` of batch column `d` of field `f`, in memory the result owns: a
@@ -1989,7 +1999,7 @@ function _runscan(
         else
             built = Vector{Any}(nothing, nf)
             for i in filteridx
-                built[i] = _scanbatchcolumn(fields[i], cols[i], ctx)
+                built[i] = _scanbatchcolumn(fields[i], cols[i], ctx; windowed)
             end
             filtercols = AbstractVector[built[i] for i in filteridx]
             _matchingrows(b, filternames, filtercols, _rowcount(r), tasks)
@@ -2082,7 +2092,7 @@ function _runscan(
     # Defer labelled outputs until the filter/window has selected their
     # rows in every batch. Filter columns themselves were already built.
     any(i -> _hasarrowtypesextension(fields[i]), outidx) &&
-        _keptlabels!(parts, kept, outidx, fields, ctx)
+        _keptlabels!(parts, kept, b.columns, dec, records, ctx)
     columns = Vector{AbstractVector}(undef, length(outidx))
     for c in eachindex(outidx)
         ps = Any[p for p in view(parts, c, :) if p !== nothing]
@@ -2097,24 +2107,38 @@ function _runscan(
     return columns, nrows, skipped
 end
 
-function _keptlabels!(parts, kept, outidx, fields, ctx)
+function _keptlabels!(parts, kept, columns, dec, records, ctx)
     views = ctx.views
     new = Set{String}()
-    for c in eachindex(outidx), k in eachindex(kept)
-        d = parts[c, k]
-        d isa AC.ArrayData || continue
-        f, rows = fields[outidx[c]], kept[k]
-        live = nothing
-        if length(rows) != d.len
-            live = _livememory(d.len, views.budget)
-            live[rows] .= true
+    for (c, bc) in enumerate(columns)
+        f = dec.fields[bc.index]
+        _hasarrowtypesextension(f) || continue
+        # A retained dictionary includes snapshots from batches with no
+        # selected rows. Their pools are already decoded, even when the
+        # index buffers were skipped. Count them in the same preflight.
+        if bc.type === nothing && f.type isa DictionaryType && _viewable(f)
+            vf = _poolfield(f, f.type)
+            for record in records
+                dict = _columndictionary(dec, record, bc.index)
+                dict === nothing || _planlabels!(views, vf, dict, nothing, new)
+            end
+            continue
         end
         convert = _viewable(f) || _labelled(f, views)
-        _planlabels!(views, f, d, convert ? live : nothing, new; convert)
+        for k in eachindex(kept)
+            d = parts[c, k]
+            d isa AC.ArrayData || continue
+            live = nothing
+            if convert && length(kept[k]) != d.len
+                live = _livememory(d.len, views.budget)
+                live[kept[k]] .= true
+            end
+            _planlabels!(views, f, d, live, new; convert)
+        end
     end
     _convertlabels!(views)
-    for c in eachindex(outidx)
-        f = fields[outidx[c]]
+    for (c, bc) in enumerate(columns)
+        f = dec.fields[bc.index]
         datas = AC.ArrayData[d for d in view(parts, c, :) if d isa AC.ArrayData]
         isempty(datas) && continue
         typed = _viewable(f) || _labelled(f, views)
@@ -2187,31 +2211,10 @@ function _scantable(
     for (i, bc) in enumerate(b.columns)
         f = fields[bc.index]
         f.type isa DictionaryType && _keepsfield(bc, precols[i]) || continue
-        # A labelled pool was already converted while building the column.
-        # Re-reading its storage here would call hooks twice and restore
-        # untyped rows. No batch built the pool of a column without rows.
-        typed = _viewable(f)
-        labelled = typed && _hasarrowtypesextension(f)
-        if labelled && nrows > 0
-            col = precols[i]
-            if col isa DictEncoded
-                pools[i] = col.pool
-            elseif col isa ChainedVector &&
-                   !isempty(col.arrays) &&
-                   all(x -> x isa DictEncoded, col.arrays)
-                snapshots = AbstractVector[]
-                for chunk in col.arrays
-                    isempty(snapshots) || last(snapshots) !== chunk.pool || continue
-                    push!(snapshots, chunk.pool)
-                end
-                pools[i] = _mergecategorypools(snapshots; widen=true, budget)
-            end
-            continue
-        end
         dictionaries = _dictionariesof(dec, records, bc.index)
         pool = _retainedpool(f, dictionaries, ctx)
         pools[i] = pool
-        if nrows == 0 && !isempty(dictionaries) && typed && !labelled
+        if nrows == 0 && !isempty(dictionaries) && _viewable(f)
             columns[i] = _emptydictcolumn(f.type, _eltypeof(columns[i]), pool, budget)
         end
     end
@@ -2242,8 +2245,34 @@ function _dictionariesof(dec::_Decoder, records, j::Int)
     return dictionaries
 end
 
-_retainedpool(f::AC.Field, dictionaries, ctx::_ScanContext) =
-    @lock ctx.lock _retainedpool(f, dictionaries, ctx.arrowtypes)
+# A scan may have kept no rows from a dictionary snapshot. Plan those
+# pools together before interning anything, reusing every one already built.
+function _planpools!(views, vf, dictionaries)
+    all(d -> haskey(views.labels.slots, (vf, d)), dictionaries) && return
+    new = Set{String}()
+    for dict in dictionaries
+        _planlabels!(views, vf, dict, nothing, new)
+    end
+    _convertlabels!(views)
+end
+
+function _retainedpool(f::AC.Field, dictionaries, ctx::_ScanContext)
+    if !isempty(dictionaries) && _hasarrowtypesextension(f) && _viewable(f)
+        views = ctx.views
+        vf = _poolfield(f, f.type)
+        _planpools!(views, vf, dictionaries)
+        T = _vieweltype(vf, dictionaries, views)
+        _chargevector!(
+            views.budget,
+            AbstractVector,
+            length(dictionaries),
+            "dictionary pools",
+        )
+        pools = AbstractVector[_dictpool(views, vf, d, T) for d in dictionaries]
+        return _mergecategorypools(pools; widen=true, budget=views.budget)
+    end
+    return _retainedpool(f, dictionaries, ctx.arrowtypes)
+end
 
 # The record bodies of a scan whose bytes are all in memory are readable.
 _fetch!(::Nothing, ks, mask, extra=NTuple{2,Int64}[]) = nothing

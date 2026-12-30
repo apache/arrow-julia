@@ -55,6 +55,11 @@ and `arrow.opaque` read as their storage, strings or bytes. Another extension na
 as its storage too, with one warning per name per process, unless a package defines a
 mapping for it ([Custom types](@ref)).
 
+Labels also apply inside rows. For example, a Struct with a `key` field
+labelled `JuliaLang.Symbol` reads as a named tuple with a `Symbol` key, and
+a list of UUIDs reads as `Arrow.ListValue{UUID}`. A label on the struct
+itself can supply a custom Julia row type.
+
 A decimal with a negative scale, or a scale above its precision, reads as it is stored:
 integers for Decimal32 and Decimal64, little-endian bytes for Decimal128 and Decimal256.
 A decimal value with more digits than its precision reads as stored, as pyarrow reads

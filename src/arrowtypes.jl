@@ -36,8 +36,13 @@ function _existingjlsymbol(name::AbstractString)
     # Checked as a `String`: other packages add methods to the iteration of
     # other string types.
     name isa String || return _existingjlsymbol(String(name)::String)
-    occursin('\0', name) && return nothing
     ncodeunits(name) <= _MAX_ARROWTYPE_SCHEMA_NAME_BYTES || return nothing
+    return _existingsymbolvalue(name)
+end
+
+# A Symbol value, unlike a schema name, may be longer than 4096 bytes.
+function _existingsymbolvalue(name::String)
+    occursin('\0', name) && return nothing
     pointer = ccall(:jl_symbol_lookup, Ptr{Cvoid}, (Cstring,), name)
     return pointer == C_NULL ? nothing : Symbol(name)
 end
@@ -1667,7 +1672,7 @@ _maxnewsymbols(ctx::_ArrowTypesContext) =
 function _liftsymbol!(ctx::_ArrowTypesContext, s::AbstractString, name::AbstractString)
     # As a `String`: see `_existingjlsymbol`.
     s isa String || return _liftsymbol!(ctx, String(s)::String, name)
-    symbol = _existingjlsymbol(s)
+    symbol = _existingsymbolvalue(s)
     symbol === nothing || return symbol
     occursin('\0', s) && _symbolnulerror(ctx, s, name)
     # A labelled column was counted before conversion (`_checknewsymbols`).
@@ -1708,8 +1713,8 @@ end
     )
 end
 
-# A JuliaLang.Symbol column's new names, counted (deduplicated) before any
-# is created, so a refused read leaves no Symbols behind.
+# Count distinct names before converting the planned columns. A filter with
+# a limit or offset plans only the next batch against the remaining allowance.
 function _checknewsymbols(
     ctx::_ArrowTypesContext,
     f::AC.Field,
@@ -1724,12 +1729,10 @@ function _checknewsymbols(
         x = col[i]
         x isa AbstractString || continue
         x = String(x)::String
-        _existingjlsymbol(x) === nothing || continue
+        _existingsymbolvalue(x) === nothing || continue
         occursin('\0', x) && _symbolnulerror(ctx, x, f.name)
         x in new && continue
         length(new) < limit || _symbollimiterror(ctx, f.name, !nested)
-        ncodeunits(x) <= _MAX_ARROWTYPE_SCHEMA_NAME_BYTES ||
-            throw(ValidationError("field $(f.name) holds an oversized Symbol"))
         _chargedictentry!(ctx.budget, String, Nothing, "new Symbol name count")
         push!(new, x)
     end

@@ -53,22 +53,19 @@ nested public values that mirrored it — is removed.
   authority. Every reader, writer, and scan-planner rule reads it; no
   second copy of any conversion exists.
 
-* **The facade owns a recursive public row builder.** For composite and
-  wrapper roots the facade builds rows itself (`_publicvalue`), mirroring
-  Core's `_value` shapes — `Vector{Pair{String,Any}}` struct rows,
-  `Vector{Any}` list rows, `Pair{Any,Any}` map rows — but converting leaf
-  values through the authority AS the row is built. Union branches convert
-  at build time, while the type id is in hand (a built row cannot recover
-  its branch, so post-hoc conversion is impossible; this is why conversion
-  moved into row construction). Top-level scalar columns keep the typed
-  bulk path plus one whole-column conversion pass; run-end-encoded and
-  dictionary roots keep their flat expansion plus one whole-column pass
-  over the values domain (the expansion output is governed by one
-  descriptor, so the one-pass rewrite stays valid and fast).
+* **Typed rows follow the child columns.** `_vieweltype` and `_rowtype`
+  determine the public row type across batches, widening it for physical
+  nulls. `_nestedbatch` builds lists and maps as views, small fixed-size
+  lists with concrete elements as tuples, and structs as named tuples.
+  A union selects its child by type id. Dictionaries and run ends index
+  columns of the same public values.
 
-* **Declared types have no `converted` flag.** `_declaredeltype(f)` walks
-  the field tree and every leaf answers with its public type. Empty,
-  all-missing, and populated columns of one field agree by construction.
+* **The dynamic builder remains a fallback.** `_viewablelayout` bounds
+  compilation by limiting row depth and struct width. It also excludes
+  duplicate struct names and list views of nested values. The fallback
+  uses ordered pairs for structs so repeated names survive.
+  `_declaredeltype(f, converted)` distinguishes public and storage types
+  on this path.
 
 * **The writer is symmetric.** Fresh composite columns accept public leaf
   values (a `NamedTuple` field of `DateTime` or `Timestamp{P}` lowers
@@ -82,19 +79,17 @@ nested public values that mirrored it — is removed.
   extension-labeled field routes through the ArrowTypes contract
   (`ArrowType(T)`-declared storage views); registered mappings written
   against that interface keep working unchanged. The boundary is the
-  extension label. Before building the parent rows, `_planlabels!` marks
-  the physical slots reached by the selected rows and counts distinct new
-  Symbol values. Batches sharing a dictionary pool contribute to the same
-  mask. A replacement pool has its own mask. Then `_convertlabels!` converts
-  each reachable slot once under the ArrowTypes cache lock. Parent columns
-  can now build their typed rows in parallel. Hidden slots repeat a live
-  value or the child is empty when none exists. A column's own dictionary
-  converts and keeps every level; a labelled dictionary below the top level
-  keeps only reachable levels, in storage order, and remaps its codes.
-  Labelled columns of fixed-width values, of
-  `Symbol`s, and of structs of such columns convert in one compiled loop over
-  typed storage columns (`_liftcolumn`); the rest convert row by row
-  (`_arrowtypescolumn`), under the per-value reserves described below.
+  extension label. Before building parent rows, `_planlabels!` marks the
+  physical slots reached by the selected rows and counts distinct new
+  Symbol values. Batches planned together share a mask per dictionary
+  snapshot. A column's own dictionary keeps every level. A nested labelled
+  dictionary keeps reachable levels in storage order and remaps its codes.
+  Then `_convertlabels!` converts each reachable slot once under the
+  ArrowTypes cache lock. Parent columns can now build typed rows in
+  parallel. Hidden slots repeat a live value or the child is empty when
+  none exists. `_liftcolumn` converts supported fixed-width values,
+  Symbols and small structs in compiled loops over typed storage columns.
+  Other labels use the row-by-row `_arrowtypescolumn` fallback.
   List views pay for the sum of their selected lengths, including overlaps,
   both for the gather indices and for the values they copy.
 
@@ -157,4 +152,7 @@ The typed tiers share no code with the dynamic row shapes, so the dynamic
 ## Scans
 
 Scan filters evaluate on the public values a full read returns, composite
-columns included: plain Julia `==` over public rows is the semantics.
+columns included. With a limit or offset, the filter plans one batch at a
+time because its results determine whether to fetch the next. Each batch
+uses the remaining Symbol allowance for the read. Output fields outside
+the filter are planned together once the selected rows are known.

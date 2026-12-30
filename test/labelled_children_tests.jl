@@ -59,6 +59,7 @@ struct Event
     note::Union{Missing,String}
     id::UUID
     size::Positive
+    age::Month
 end
 ArrowTypes.arrowname(::Type{Event}) = Symbol("JuliaLang.ArrowTests.LabelledChildren.Event")
 ArrowTypes.JuliaType(::Val{Symbol("JuliaLang.ArrowTests.LabelledChildren.Event")}) = Event
@@ -93,6 +94,7 @@ event(i) = Event(
     i % 3 == 0 ? missing : "note $i",
     UUID(i),
     Positive(i),
+    Month(i),
 )
 
 roundtrip(x; kw...) = Arrow.Table(Arrow.tobuffer((; x); kw...)).x
@@ -199,6 +201,21 @@ function readcolumn(f, d)
     return Arrow.Table(Arrow.writestream(schema, [AC.RecordBatch(schema, [d], d.len)])).x
 end
 
+function viewed(f, ds...)
+    budget = Arrow.AllocationBudget(1 << 30)
+    ctx = Arrow._ScanContext(
+        Arrow._ViewContext(String, budget),
+        Arrow._ArrowTypesContext(; budget),
+    )
+    new = Set{String}()
+    for d in ds
+        Arrow._planlabels!(ctx.views, f, d, nothing, new)
+    end
+    Arrow._convertlabels!(ctx.views)
+    x = Arrow._viewcolumn(f, collect(ds), ctx.views)
+    return x, (1 << 30) - Arrow._remaining(budget)
+end
+
 @testset "sliced and run-end encoded storage" begin
     # A struct column that starts two rows into its children, where the
     # skipped rows hold zeros (as a scan's slices and the C data interface do).
@@ -207,8 +224,7 @@ end
     present = AC._bitmapbuffer(Bool[true, true, true, false, true])
     sd = AC.ArrayData(sf.type, 3, [present]; offset=2, children=[cd], nullcount=1)
     want = [(p=Positive(3),), missing, (p=Positive(5),)]
-    ctx = Arrow._ScanContext(Arrow._ViewContext(), Arrow._ArrowTypesContext())
-    x = Arrow._viewcolumn(sf, [sd], ctx.views)
+    x = first(viewed(sf, sd))
     @test isequal(x, want)
 
     rf, rd = AC.fromjulia("run_ends", Int32[2, 3])
@@ -232,16 +248,6 @@ const seen = Int64[]
 ArrowTypes.arrowname(::Type{Counted}) = :ArrowTestCounted622
 ArrowTypes.JuliaType(::Val{:ArrowTestCounted622}) = Counted
 ArrowTypes.fromarrow(::Type{Counted}, x::Int64) = (push!(seen, x); Counted(x))
-
-function viewed(f, ds...)
-    budget = Arrow.AllocationBudget(1 << 30)
-    ctx = Arrow._ScanContext(
-        Arrow._ViewContext(String, budget),
-        Arrow._ArrowTypesContext(; budget),
-    )
-    x = Arrow._viewcolumn(f, collect(ds), ctx.views)
-    return x, (1 << 30) - Arrow._remaining(budget)
-end
 
 @testset "slices, overlapping views and unused runs" begin
     cf, cd = labelled("item", Counted, AC.fromjulia("item", Int64[0, 0, 3, 4, 0])...)
@@ -352,22 +358,34 @@ end
     _, other = AC.fromjulia("x", Int64[8, 2])
     @test first(viewed(f, a, batch([0], other))) == Counted.([3, 3, 8])
     @test sort(seen) == [1, 2, 3, 4, 8]
+
+    # Enough rows for the two batches to run on separate tasks.
+    schema = AC.Schema([f])
+    d = batch(fill(Int8(1), Arrow._VALUES_PER_TASK ÷ 2 + 1))
+    bytes = Arrow.writestream(schema, fill(AC.RecordBatch(schema, [d], d.len), 2))
+    filter = Arrow.colcmp(==, Arrow.col(:x), Counted(9))
+    for kw in ((; filter), (; filter, limit=1))
+        empty!(seen)
+        t = Arrow.Table(bytes; ntasks=2, kw...)
+        @test isempty(t.x)
+        @test DataAPI.levels(t.x) == Counted.([1, 3, 4])
+        @test seen == [1, 3, 4]
+    end
 end
 
 @testset "labelled dictionaries keep unused levels" begin
     nlevels(bytes) = Int(Arrow.readstream(bytes).batches[1].columns[1].dictionary.len)
     for pool in ([:a, :b, :c], [(k=:a,), (k=:b,), (k=:c,)])
         bytes = take!(Arrow.tobuffer((; x=PooledArray(pool)[1:2])))
-        t = Arrow.Table(bytes)
-        @test DataAPI.levels(t.x) == pool
         for kw in ((;), (; limit=1), (; limit=0))
             t = Arrow.Table(bytes; kw...)
+            @test DataAPI.levels(t.x) == pool
             @test nlevels(take!(Arrow.tobuffer(t))) == 3
         end
     end
 end
 
-@testset "preflight all Symbol values before interning any" begin
+@testset "Symbol preflight and the per-read limit" begin
     raw = ["arrow622_$(time_ns())_$i" for i = 1:4]
     sf, _ = labelled("key", Symbol, AC.fromjulia("key", raw)...)
     f = AC.Field("x", AC.StructType(); nullable=false, children=[sf])
@@ -398,7 +416,23 @@ end
         filter=Arrow.colcmp(==, Arrow.col(:x), (key=:absent,)),
         limits=Arrow.Limits(max_new_symbols=2),
     )
-    @test all(x -> Arrow._existingjlsymbol(x) === nothing, raw)
+    # Both snapshots are retained, even if only the first contributes rows.
+    t = AC.DictionaryType(AC.IntType(8, true), sf.type, false)
+    df = AC.Field("x", t; nullable=false, metadata=sf.metadata)
+    ds = AC.Schema([df])
+    function dictbatch(names)
+        _, pool = AC.fromjulia("x", names)
+        return AC.RecordBatch(ds, [Arrow._dictbatch(df, Int64[0], pool)], 1)
+    end
+    dictbytes = Arrow.writestream(ds, [dictbatch(raw[1:2]), dictbatch(raw[3:4])])
+    for limit in (0, 1)
+        @test_throws Arrow.ValidationError Arrow.Table(
+            dictbytes;
+            limit,
+            limits=Arrow.Limits(max_new_symbols=2),
+        )
+        @test all(x -> Arrow._existingjlsymbol(x) === nothing, raw)
+    end
     kept = Arrow.Table(
         bytes;
         scan=Tables.Scan(offset=1, limit=1),
@@ -406,8 +440,65 @@ end
     )
     @test only(kept.x).key === Symbol(raw[2])
     @test all(x -> Arrow._existingjlsymbol(x) === nothing, raw[[1, 3, 4]])
+    # A windowed filter must evaluate one batch to know if it needs the
+    # next. Only the first batch fits. A Stream has a fresh limit per batch.
+    for window in ((; limit=1), (; offset=1))
+        names = ["window_$(time_ns())_$i" for i = 1:4]
+        input = Arrow.writestream(schema, [batch(names[1:2]), batch(names[3:4])])
+        limits = Arrow.Limits(max_new_symbols=2)
+        filter = Arrow.colcmp(==, Arrow.col(:x), (key=:absent,))
+        @test_throws Arrow.ValidationError Arrow.Table(input; filter, limits, window...)
+        @test map(x -> Arrow._existingjlsymbol(x) !== nothing, names) ==
+              [true, true, false, false]
+        # A hit in the first batch must not try to convert the second.
+        hit = (key=Symbol(names[1]),)
+        firsthit = Arrow.Table(
+            input;
+            filter=Arrow.colcmp(==, Arrow.col(:x), hit),
+            limit=1,
+            limits=Arrow.Limits(max_new_symbols=0),
+        )
+        @test only(firsthit.x) == hit
+        @test [length(b.x) for b in Arrow.Stream(input; limits)] == [2, 2]
+    end
+
+    long = repeat("v", Arrow._MAX_ARROWTYPE_SCHEMA_NAME_BYTES + 1)
+    input = Arrow.writestream(schema, [batch([long, long])])
+    for limit in (1, 0)
+        t = Arrow.Table(input; limits=Arrow.Limits(max_new_symbols=limit))
+        @test String.(getproperty.(t.x, :key)) == [long, long]
+    end
+
     bad, data = labelled("x", Symbol, AC.fromjulia("x", Int64[1])...)
     @test_throws Arrow.ValidationError readcolumn(bad, data)
+end
+
+@testset "C dictionary with a labelled struct and labelled children" begin
+    # A C dictionary has separate metadata for the indices and pool. The
+    # schema children describe the pool, not the childless index array.
+    key, data = labelled("key", Symbol, AC.fromjulia("key", ["a", "b"])...)
+    attrs = AC.DictionaryValueAttributes("values", false, nothing)
+    t = AC.DictionaryType(AC.IntType(8, true), AC.StructType(), false, attrs)
+    f = AC.Field(
+        "x",
+        t;
+        nullable=false,
+        children=[key],
+        metadata=["ARROW:extension:name" => "JuliaLang.Tuple"],
+    )
+    pool = AC.ArrayData(t.valuetype, 2, [AC.BufferSlice()]; children=[data], nullcount=0)
+    d = Arrow._dictbatch(f, Int64[1, 0], pool)
+    schema = AC.Schema([f])
+    batches = [AC.RecordBatch(schema, [d], 2)]
+    table = Arrow._ctable(
+        schema,
+        batches,
+        String,
+        1,
+        Arrow.Limits(),
+        Arrow.AllocationBudget(1 << 20),
+    )
+    @test table.x == [(:b,), (:a,)]
 end
 
 @testset "retained typed rows, Writer and append" begin

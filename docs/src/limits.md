@@ -91,10 +91,16 @@ catch err
 end
 ```
 
-Symbols last for the rest of the process, so a read interns at most `max_new_symbols`
-new `Symbol` values from `Symbol` columns, and refuses a column that needs more before
-interning any. Such a column can be read as strings: `Arrow.Table(path; select=[:id =>
-String])`. A filter on that column still compares `Symbol`s, so it interns them.
+Julia keeps Symbols for the life of the process. `Arrow.Table` interns at most
+`max_new_symbols` new `Symbol` values per read, including values inside nested rows.
+`Arrow.Stream` applies the limit separately to each record batch.
+
+The reader counts distinct new values before converting a column. A filter with
+a limit or offset must evaluate one batch to know whether it needs the next.
+It checks each batch against the remaining allowance. If a later batch exceeds
+that allowance, Symbols from earlier batches remain interned.
+`Arrow.Table(path; select=[:id => String])` reads a Symbol column as strings.
+A filter on that column still compares Symbols and interns them.
 
 Column names and time-zone names become `Symbol`s too. A read refuses, with a
 `ValidationError`, a name longer than 4096 bytes, a schema that would intern more than
