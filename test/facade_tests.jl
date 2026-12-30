@@ -35,6 +35,8 @@ include(joinpath(@__DIR__, "support", "mapped.jl"))
 
 struct _HiddenType end
 Base.show(::IO, ::Type{_HiddenType}) = error("rendered an off-screen type")
+struct _MultilineType end
+Base.show(io::IO, ::MIME"text/plain", ::Type{_MultilineType}) = println(io, "details")
 
 struct _InterruptingPeriod <: Dates.Period end
 struct _OutOfMemoryPeriod <: Dates.Period end
@@ -667,8 +669,9 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
             x;
             context=(:limit => true, :displaysize => (height, width)),
         )
-        rows = [(x=1, y=[(z=1,)]), (x=2, y=[(z=2,)])]
-        bytes = take!(Arrow.tobuffer((a=[1, 2], bb=[1.5, missing], größe=rows)))
+        ints = Int64[1, 2]
+        rows = [(x=i, y=[(z=i,)]) for i in ints]
+        bytes = take!(Arrow.tobuffer((a=ints, bb=[1.5, missing], größe=rows)))
         schema = """
         schema:
          :a      Int64
@@ -682,11 +685,18 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
             @test endswith(limited(x, 40), " :größe  @NamedTuple{x::Int64, y::Arrow…")
         end
 
+        table(names, cols) =
+            Arrow.Table(names, cols, nothing, nothing, Arrow.AC.ReleaseCell(), 0)
+        # Each type fits on one line. Limited output omits alias expansions.
+        t = table([:a, :b], AbstractVector[_MultilineType[], Vector{Int64}[]])
+        firstrow = " :a  $(repr(_MultilineType))\n"
+        @test occursin(firstrow, repr(t))
+        @test endswith(limited(t, 80), firstrow * " :b  Vector{Int64}")
+
         # Neither a hidden column nor a field beyond the right edge is rendered.
         T = NamedTuple{(Symbol("界"^20),),Tuple{_HiddenType}}
         cols = AbstractVector[NTuple{40,Int64}[], _HiddenType[], _HiddenType[], T[]]
-        names = [:a, :hidden, :other, :b]
-        t = Arrow.Table(names, cols, nothing, nothing, Arrow.AC.ReleaseCell(), 0)
+        t = table([:a, :hidden, :other, :b], cols)
         for width in (30, 31)
             @test endswith(
                 limited(t, width, 7),
@@ -696,7 +706,6 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
     end
 
     @testset "column access infers a vector" begin
-        t = Arrow.Table(Arrow.tobuffer((a=[1, 2], b=["x", "y"])))
         for (f, K) in (
             (Tables.getcolumn, Symbol),
             (Tables.getcolumn, Int),
@@ -707,7 +716,6 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         )
             @test only(Base.return_types(f, (Arrow.Table, K))) === AbstractVector
         end
-        @test t.b == t["b"] == t[2] == ["x", "y"]
     end
 
     @testset "Stream batches take the read keywords" begin

@@ -2402,9 +2402,8 @@ function _showschema(io::IO, t::Table)
     end
 end
 
-# An `IO` that stops Julia's printer, by throwing `_SchemaFull`, as soon as the next
-# character would wrap: the full name of a nested type can run to thousands of
-# characters, which take a second to make.
+# A nested type name can span thousands of characters. Stop Julia's printer
+# as soon as the next character would wrap.
 struct _SchemaFull <: Exception end
 mutable struct _SchemaIO <: IO
     const buf::IOBuffer
@@ -2424,10 +2423,15 @@ function Base.write(io::_SchemaIO, byte::UInt8)
 end
 
 function _schematext(io::IO, @nospecialize(x), width::Int)
-    get(io, :limit, false) || return sprint(show, MIME"text/plain"(), x; context=io)
+    if !get(io, :limit, false)
+        # Fall back to single-line output as in Base.print_matrix.
+        text = sprint(show, MIME"text/plain"(), x; context=io)
+        return occursin('\n', text) ? sprint(show, x; context=io) : text
+    end
     out = _SchemaIO(IOBuffer(append=true), width, 0)
     try
-        show(IOContext(IOContext(out, io), :color => false), MIME"text/plain"(), x)
+        # The text/plain printer can buffer an entire alias expansion.
+        show(IOContext(IOContext(out, io), :color => false), x)
     catch e
         e isa _SchemaFull || rethrow()
         truncate(out.buf, out.cut)
