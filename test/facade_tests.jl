@@ -33,6 +33,13 @@ import DataDecimals, Durations
 using DataStrings: StringVector, StringPayload, BytesVector, DataBytes
 include(joinpath(@__DIR__, "support", "mapped.jl"))
 
+# An openable source whose do-block checks the producer's exit status.
+struct _CommandSource
+    cmd::Cmd
+end
+Base.open(s::_CommandSource, mode::AbstractString) = open(s.cmd, mode)
+Base.open(f::Function, s::_CommandSource, mode::AbstractString) = open(f, s.cmd, mode)
+
 struct _InterruptingPeriod <: Dates.Period end
 struct _OutOfMemoryPeriod <: Dates.Period end
 struct _CustomPeriod <: Dates.Period
@@ -315,6 +322,76 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         @test_throws ArgumentError Tables.rows(Arrow.Stream(bytes))
         @test_throws ArgumentError Tables.columntable(Arrow.Stream(bytes))
         @test_throws ArgumentError Tables.rowtable(Arrow.Stream(bytes))
+    end
+
+    Sys.iswindows() || @testset "named pipe paths" begin
+        mktempdir() do dir
+            path = joinpath(dir, "pipe")
+            data = joinpath(dir, "data")
+            run(`mkfifo $path`)
+            # Both ends block on open. The complete input fits in the pipe.
+            function frompipe(read; kwargs...)
+                return open(`sh -c 'exec cat "$1" > "$2"' sh $data $path`) do _
+                    read(path; kwargs...)
+                end
+            end
+            for file in (true, false)
+                Arrow.write(data, (x=[1, 2, 3, 4],); file, batchsize=2)
+                for mmap in (false, true)
+                    @test frompipe(Arrow.Table; mmap).x == [1, 2, 3, 4]
+                    s = frompipe(Arrow.Stream; mmap)
+                    batch, state = iterate(s)
+                    @test batch.x == [1, 2]
+                    if file
+                        @test s[2].x == [3, 4]
+                    else
+                        # The second batch is still unread on the pipe.
+                        io = s.src.messages.io
+                        @test isfifo(stat(io)) && !eof(io)
+                        @test_throws ArgumentError iterate(s)
+                        @test only(Iterators.rest(s, state)).x == [3, 4]
+                        @test !isopen(io)
+                        @test batch.x == [1, 2]
+                        @test_throws ArgumentError iterate(s)
+                    end
+                end
+            end
+
+            # macOS reports the bytes waiting in an anonymous pipe as its size.
+            if Sys.isapple()
+                open(`cat $data`) do writer
+                    wait(writer)
+                    fd = reinterpret(Cint, Base._fd(writer.out))
+                    s = Arrow.Stream("/dev/fd/$fd")
+                    @test [b.x for b in s] == [[1, 2], [3, 4]]
+                end
+            end
+            for limit in (0, 1)
+                s = frompipe(Arrow.Stream; limit)
+                limit == 1 && @test first(s).x == [1]
+                @test !isopen(s.src.messages.io)
+            end
+            for target in (identity, first)
+                s = frompipe(Arrow.Stream)
+                Arrow.release!(target(s))
+                @test !isopen(s.src.messages.io)
+                @test_throws InvalidStateException iterate(s)
+            end
+            s = frompipe(Arrow.Stream; select=[:x => String])
+            @test_throws MethodError first(s)
+            @test !isopen(s.src.messages.io)
+            open(data) do io
+                s = Arrow.Stream(io)
+                collect(s)
+                Arrow.release!(s)
+                @test isopen(io)
+            end
+            failed = `sh -c 'cat "$1"; exit 1' sh $data`
+            @test_throws ProcessFailedException Arrow.Stream(_CommandSource(failed))
+            for read in (Arrow.Table, Arrow.Stream)
+                @test_throws ArgumentError read(dir)
+            end
+        end
     end
 
     @testset "a stream-format Stream reads one batch at a time" begin

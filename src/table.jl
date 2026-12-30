@@ -31,10 +31,10 @@
                 ntasks=Threads.nthreads(), limits=Arrow.Limits()) -> Arrow.Table
 
 Read Arrow IPC data, in the file or the stream format, as Tables.jl columns. `source` is
-a path, an `IO` (read to its end), a byte vector (read in place: do not modify it while
-the columns are in use), or an [`Arrow.AbstractArrowSource`](@ref). Any other `source`
-that `open(source, "r")` accepts, such as a FilePathsBase.jl path, reads as the file or
-`IO` it opens.
+a path, an `IO`, a byte vector, or an [`Arrow.AbstractArrowSource`](@ref). Pipes and
+`IO`s are read to the end. A byte vector is read in place, so do not modify it while
+the columns are in use. Any other `source` that `open(source, "r")` accepts, such as a
+FilePathsBase.jl path, reads as the file or `IO` it opens.
 
 - `select` keeps the given columns, in that order: names, indices, a regex, a vector of
   them, or a function `(i, name) -> Bool`; `name => newname` renames a column and
@@ -43,8 +43,8 @@ that `open(source, "r")` accepts, such as a FilePathsBase.jl path, reads as the 
   such as `filter=Arrow.col(:fare) > 10`.
 - `limit` keeps at most that many rows, and `offset` skips that many rows first.
 - `scan` takes a `Tables.Scan` instead of those keywords.
-- `mmap` memory-maps a path. It is the default except on Windows, which cannot delete a
-  mapped file.
+- `mmap` memory-maps a regular file. It is the default except on Windows, which cannot
+  delete a mapped file.
 - `stringtype=String` reads strings as `String`s instead of `DataStrings.DataString`s.
 - Up to `ntasks` tasks decode record batches and build columns; `ntasks=1` reads on the
   calling task. The result does not depend on `ntasks`.
@@ -507,8 +507,9 @@ getmetadata(::Any) = nothing
 
 End a read: the table refuses further column access, and a stream refuses
 further iteration. Every `Table` a `Stream` yields shares its source, so
-releasing either one releases both. Columns taken before the release remain
-usable and keep the memory they read: a memory-mapped file is unmapped once
+releasing either one releases both. This closes a pipe opened by path. An
+`IO` passed in stays open. Columns taken before the release remain usable
+and keep their memory. A memory-mapped file is unmapped once
 the table and all of its columns are garbage collected. Idempotent.
 """
 AC.release!(t::Table) = AC.release!(getfield(t, :closed))
@@ -1680,10 +1681,8 @@ _isfileregion(r::OwnerRegion) =
     AC.slicebytes(AC.subslice(AC.BufferSlice(r, 0, r.len), 0, 6)) == FILE_MAGIC
 
 # The bytes of `source` as one region, and whether it is a file mapping: a
-# path mapped (or read, with `mmap=false`), an `IO` read to its end, a byte
-# vector in place, or an opened reader's bytes.
-_openregion(path::AbstractString; kwargs...) =
-    open(io -> _fileregion(io, path; kwargs...), path, "r")
+# file mapped (or read with `mmap=false`), an `IO` or pipe read to its end,
+# a byte vector in place, or an opened reader's bytes.
 function _openregion(io::IO; budget, kwargs...)
     eof(io) && _atend(io)
     return heapregion(_readio(io, budget)), false
@@ -1697,6 +1696,7 @@ function _openregion(src::Union{IPCStream,ArrowFile}; budget, kwargs...)
     bytes = AC.slicebytes(AC.BufferSlice(src.region, 0, src.region.len))
     return heapregion(bytes), false
 end
+# The source's do-block can check the read, e.g. a command's exit status.
 function _openregion(source; kwargs...)
     _openable(source, "r") || _unreadable(source)
     return open(source, "r") do io
@@ -1704,15 +1704,24 @@ function _openregion(source; kwargs...)
     end
 end
 
-# An open file, from its start (`label` names it in errors). Columns read a
-# mapping in place, so `release!` does not unmap it: the mapping lives until
-# nothing reaches it.
-function _fileregion(io::IOStream, label; mmap::Bool, budget)
-    reported = stat(io).size
+function _fileregion(io::IOStream, label; mmap::Bool, budget, pipe=nothing)
+    st = stat(io)
+    isdir(st) && throw(ArgumentError("$label is a directory, not an Arrow file"))
+    # Pipes can report the bytes waiting, and generated files can report zero.
+    if !isfile(st) || iszero(st.size)
+        pipe === nothing && return _openregion(io; budget)
+        # Stream keeps its own descriptor after the source's do-block closes io.
+        fd = Libc.dup(Base.RawFD(Base.fd(io)))
+        Base.systemerror("dup", fd == Base.RawFD(-1))
+        pipe[] = Base.fdio(reinterpret(Cint, fd), true)
+        return nothing
+    end
+    reported = st.size
     (reported isa Integer && 0 <= reported <= typemax(Int)) ||
         throw(AC.ValidationError("source file length is not addressable"))
     size = Int(reported)
-    mmap && size > 0 && return AC._mmapregion(io, label; eager=false), true
+    # Columns can outlive release!, so the mapping lives until GC.
+    mmap && return AC._mmapregion(io, label; eager=false), true
     _chargevector!(budget, UInt8, size, "source file read")
     bytes = Base.read(io, size)
     length(bytes) == size || throw(
@@ -2006,22 +2015,22 @@ apply to each batch, and `limit` and `offset` count rows across batches. A
 stream is its own `Tables.partitions`, so `Arrow.write(sink, stream)` writes a record
 batch for each batch read.
 
-Batches are read as the iteration reaches them: from a stream-format `IO`, such as a
-pipe or a socket, as they arrive; from a mapped path, in place; and from an
-[`Arrow.AbstractArrowSource`](@ref), by range: a batch of at most 1 MiB whole, several to
-a request, and a larger one only its selected and filter columns. A file-format `IO` is
-read to its end first. A loop that drops each batch holds one batch at a time, plus the
-dictionaries, and each batch is read under its own allocation allowance
-([`Arrow.Limits`](@ref)).
+For stream-format input from an `IO` or a named pipe, each batch is read as it arrives.
+File-format input from either is read to the end first. A mapped file is read in place.
+An [`Arrow.AbstractArrowSource`](@ref) is read by range, fetching batches of at most
+1 MiB whole, several to a request, and only the selected and filter columns of larger
+batches. A loop that drops each batch holds one batch at a time, plus the dictionaries.
+Each batch has its own allocation allowance ([`Arrow.Limits`](@ref)).
 
 `Tables.schema(stream)`, `Tables.columnnames(stream)`, `DataAPI.metadata(stream)`, and
 `DataAPI.colmetadata(stream, col)` read no data. A file-format source also has
 `length(stream)`, `stream[i]`, and `DataAPI.nrow(stream)`, counted from the batches'
-metadata. A stream-format source is read in order, and one over an `IO` can be iterated
-once.
+metadata. A stream-format source is read in order, and one over an `IO` or a pipe can be
+iterated once.
 
 The tables a stream yields share its source: [`Arrow.release!`](@ref) of the stream or
-of any of them releases all of them.
+of any of them releases all of them. If you stop early, release the stream to close
+a pipe opened by path. An `IO` you pass in stays open.
 """
 struct Stream
     src::Union{ArrowFile,_RangedFile,_StreamReader,ImportedStream}
@@ -2034,6 +2043,14 @@ struct Stream
     scan::Union{Nothing,Tables.Scan}   # the request; its window spans the batches
     plan::_ScanPlan                    # every column when there is no request
     mask::BitVector                    # the fields a batch decodes
+end
+
+# The stream and its batches share this release action. Finishing iteration
+# closes the pipe without revoking the batches already handed out.
+function _releasepipe(p::Ptr{Cvoid})::Cvoid
+    io = unsafe_pointer_to_objref(p)::IOStream
+    isopen(io) && close(io)
+    return nothing
 end
 
 function Stream(
@@ -2056,25 +2073,40 @@ function Stream(
     _checkstringtype(stringtype)
     ntasks = _checkntasks(ntasks)
     budget = _sourcebudget(source, readlimits)
-    src = _openstream(source; mmap=mmap, limits=readlimits, budget=budget)
-    fields = _batchfields(src)
-    # A scan that does not fit the schema fails here, not at the first batch.
-    scan === nothing || (scan = _requestedscan(scan, _fieldnamesymbols(fields)))
-    plan = _ScanPlan(something(scan, Tables.Scan()), fields, _readbudget(readlimits, 0))
-    b = plan.bound
-    mask = _fieldmask(vcat(Int[c.index for c in b.columns], b.filtercols), length(fields))
-    return Stream(
-        src,
-        budget,
-        AC.ReleaseCell(),
-        _ArrowTypesContext(budget=budget),
-        ReentrantLock(),
-        _ViewContext(stringtype, budget),
-        ntasks,
-        scan,
-        plan,
-        mask,
-    )
+    # Only a pipe opened by path belongs to the stream. A caller's IO is borrowed.
+    owned = Ref{Union{Nothing,IOStream}}(nothing)
+    try
+        src = _openstream(source; mmap, limits=readlimits, budget, pipe=owned)
+        pipe = owned[]
+        fields = _batchfields(src)
+        # A scan that does not fit the schema fails here, not at the first batch.
+        scan === nothing || (scan = _requestedscan(scan, _fieldnamesymbols(fields)))
+        plan = _ScanPlan(something(scan, Tables.Scan()), fields, _readbudget(readlimits, 0))
+        b = plan.bound
+        mask =
+            _fieldmask(vcat(Int[c.index for c in b.columns], b.filtercols), length(fields))
+        closed = if pipe !== nothing && src isa _StreamReader && b.limit != 0
+            AC.ReleaseCell(@cfunction(_releasepipe, Cvoid, (Ptr{Cvoid},)), pipe)
+        else
+            pipe === nothing || close(pipe)
+            AC.ReleaseCell()
+        end
+        return Stream(
+            src,
+            budget,
+            closed,
+            _ArrowTypesContext(budget=budget),
+            ReentrantLock(),
+            _ViewContext(stringtype, budget),
+            ntasks,
+            scan,
+            plan,
+            mask,
+        )
+    catch
+        owned[] === nothing || close(owned[])
+        rethrow()
+    end
 end
 
 Stream(::AbstractVector{UInt8}, ::Integer, ::Any=nothing; kwargs...) =
@@ -2082,15 +2114,10 @@ Stream(::AbstractVector{UInt8}, ::Integer, ::Any=nothing; kwargs...) =
 
 AC.release!(s::Stream) = AC.release!(getfield(s, :closed))
 
-# The reader of a stream's source. A path, a byte vector, or an opened reader
-# reads in place: a stream-format region frames its messages as the iteration
-# reaches them, and a file-format region decodes its record batches on
-# demand. A stream-format `IO` is read one message at a time, and a
-# file-format `IO` to its end. A byte-range source is fetched as it is
-# iterated: a file-format object one record batch at a time (its footer and
-# dictionaries first), a stream-format object one message at a time.
-function _openstream(source; mmap::Bool, limits::Limits, budget)
-    region, mapped = _openregion(source; mmap=mmap, budget=budget)
+function _openstream(source; mmap::Bool, limits::Limits, budget, pipe)
+    input = _openregion(source; mmap, budget, pipe)
+    input === nothing && return _openstream(pipe[]::IOStream; limits, budget)
+    region, mapped = input
     _boundbudget!(budget, limits, region.len)
     _isfileregion(region) || return _StreamReader(_RegionMessages(region), limits)
     return _unmaponerror(() -> _readfile(region, limits, budget), region, mapped)
@@ -2157,17 +2184,14 @@ Base.IteratorSize(::Type{Stream}) = Base.SizeUnknown()
 
 # Record batch `i` of the stream, what fetching its bodies needs (`nothing`
 # when they are in memory), and the allowance it decodes under; `nothing` past
-# the end. A stream-format source returns its batches in order (`i == 1`
-# starts over).
+# the end. A stream-format source returns its batches in order.
 function _streambatch(s::Stream, i::Int)
     src = s.src
     if src isa _StreamReader
-        return @lock src.lock begin
-            i == 1 && _restart!(src)
-            got = _nextrecord!(src)
-            got === nothing ? nothing :
-            (_ScanRecord(first(got).plan, first(got).dictionaries), nothing, last(got))
-        end
+        got = _nextrecord!(src)
+        got === nothing && return nothing
+        record, budget = got
+        return _ScanRecord(record.plan, record.dictionaries), nothing, budget
     end
     if src isa ImportedStream
         b = AC.nextbatch!(src)
@@ -2189,8 +2213,23 @@ function Base.iterate(s::Stream, state::NTuple{3,Int}=(1, 0, 0))
     scan === nothing || scan.limit === nothing || yielded < scan.limit || return nothing
     src = s.src
     # A stream-format source decodes against the stream's current state.
-    src isa _StreamReader && return @lock src.lock _iteratestream(s, i, skipped, yielded)
-    return _iteratestream(s, i, skipped, yielded)
+    src isa _StreamReader || return _iteratestream(s, i, skipped, yielded)
+    return @lock src.lock begin
+        i == 1 && _restart!(src)
+        pipe = s.closed.arg
+        pipe isa IOStream || return _iteratestream(s, i, skipped, yielded)
+        try
+            batch = _iteratestream(s, i, skipped, yielded)
+            if batch === nothing || (scan !== nothing && scan.limit == last(batch)[3])
+                close(pipe)
+            end
+            return batch
+        catch
+            src.failed = true
+            close(pipe)
+            rethrow()
+        end
+    end
 end
 
 function _iteratestream(s::Stream, i::Int, skipped::Int, yielded::Int)
