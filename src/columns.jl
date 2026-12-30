@@ -2682,8 +2682,11 @@ end
 # because the row types depend on what it returns.
 
 # IPC stores a dictionary value's label on its index field. C data can
-# instead give the values their own field metadata.
-_poolfield(f, t) = _arrowtypesdictvaluefield(f, t; retainmetadata=true, nullable=false)
+# instead give the values their own field metadata. An unlabelled pool has
+# the same type from both.
+_poolfield(f, t) =
+    _arrowtypesextension(f) === nothing ? AC.dictvaluefield(f, t) :
+    _arrowtypesdictvaluefield(f, t; retainmetadata=true, nullable=false)
 
 _labelled(::AC.Field, ::Nothing) = false
 _labelled(f::AC.Field, ctx::_ViewContext) = _labeltarget(f, ctx) !== nothing
