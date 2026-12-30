@@ -20,10 +20,12 @@ under the License.
 # Which issue does this PR close?
 
 <!--
-Arrow.jl is developed the Apache way: in the open, with room for others to join
-in before the code is written. So please open an issue for a bug fix or a
-feature first, and link it here. GitHub closes the issue when the PR merges.
-A typo or another trivial fix needs no issue: say so instead.
+Arrow.jl follows the Apache way of working in the open. Find or open an issue
+before starting a bug fix or feature so others can join in.
+
+The line below closes the issue when the PR merges into the default branch.
+For partial fixes, use `Refs #NNN` instead. For typos and other trivial fixes,
+write `No issue`.
 -->
 
 Closes #NNN.
