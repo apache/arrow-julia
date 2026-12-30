@@ -133,6 +133,16 @@ using Test, Arrow, Tables, Dates, UUIDs, PooledArrays, CategoricalArrays, DataAP
                 @test isequal(back, v)
             end
         end
+        U = Union{Int32,Float64}
+        for v in (U[], Union{Missing,U}[missing]), mark in (identity, Arrow.RunEndEncode)
+            back = Arrow.Table(bytesof((; x=mark(categorical(v))))).x
+            @test eltype(back) == Union{Missing,U} || isempty(v) && eltype(back) == U
+            @test isequal(back, v)
+        end
+        # With no level at all, the marker still holds.
+        bytes = bytesof((; x=Arrow.RunEndEncode(categorical([missing, missing]))))
+        @test fieldof(bytes).type isa AC.RunEndEncodedType
+        @test isequal(Arrow.Table(bytes).x, [missing, missing])
         c = categorical(["b", "a", missing]; levels=["a", "b", "unused"], ordered=true)
         back = Arrow.Table(bytesof((x=Arrow.DictEncode(c),); batchsize=2)).x
         @test DataAPI.levels(back) == ["a", "b", "unused"]

@@ -4181,9 +4181,10 @@ function _refpoolhint(x::AbstractVector, pool)
     mapped = ArrowTypes.ArrowType(T) !== T || ArrowTypes.arrowname(T) !== Symbol()
     if !mapped
         if all(v -> v === missing, pool)
-            # With no level to unwrap, use only a concrete inferred type.
+            # With no level to unwrap, use only an inferred type that names
+            # concrete types: one, or a union of them.
             U = Base.promote_op(DataAPI.unwrap, T)
-            U !== T && isconcretetype(U) && return U[], true
+            U !== T && all(isconcretetype, Base.uniontypes(U)) && return U[], true
         elseif _uninferred(any, v -> v !== missing && DataAPI.unwrap(v) !== v, pool)::Bool
             return [DataAPI.unwrap(v) for v in pool if v !== missing], true
         end
