@@ -195,8 +195,16 @@ function fromarrow end
 fromarrow(::Type{T}, x...) where {T} = T(x...)
 function fromarrow(::Type{T}, x) where {T}
     x isa T && return x
-    T isa Union && Missing <: T && return fromarrow(Base.nonmissingtype(T), x)
+    T isa Union && Missing <: T && return fromarrow(_nonmissingtype(T), x)
     return _fromarrow(T, x)
+end
+
+# Before Julia 1.3, nonmissingtype returns a union with a parametric type, such as
+# Union{Missing,Base.CodeUnits}, unchanged.
+@static if VERSION < v"1.3"
+    _nonmissingtype(::Type{T}) where {T} = Core.Compiler.typesubtract(T, Missing)
+else
+    const _nonmissingtype = Base.nonmissingtype
 end
 
 # Keep storage-specific fallbacks separate so they don't compete with
