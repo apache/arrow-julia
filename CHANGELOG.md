@@ -19,6 +19,18 @@
 
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `Arrow.RunEndEncode(v)` marks a column to write run-end encoded.
+
+### Fixed
+
+- Run-end encoded `nothing`s and other registered values stored as Arrow Null read as
+  themselves instead of `missing`. A run-end encoded union takes its nullability from
+  its children.
+
 ## 3.0.0 - Unreleased
 
 Arrow.jl 3.0 is a new implementation of the reader, the writer, and the C data

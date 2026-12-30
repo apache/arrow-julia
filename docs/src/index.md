@@ -56,7 +56,7 @@ Arrow.jl implements version 1.5 of the Arrow columnar format: the IPC file and s
 formats, LZ4 frame and Zstandard compression, dictionary encoding with delta and
 replacement dictionaries, extension types, and the [C data interface](@ref "C data
 interface"). It reads every data type of that version, and writes all of them except
-dictionary encoding inside a nested column. A few types have no Julia type of their own,
-such as run-end encoding, list views, sparse unions, and date64; they are written when a
-table read from Arrow is written again ([Rewriting tables](@ref)). It needs no Arrow C++
-library.
+dictionary encoding inside a nested column. Run-end encoding is written for columns marked
+with [`Arrow.RunEndEncode`](@ref). A few types have no Julia type of their own, such as
+list views, sparse unions, and date64; they are written when a table read from Arrow is
+written again ([Rewriting tables](@ref)). It needs no Arrow C++ library.

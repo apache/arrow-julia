@@ -182,6 +182,29 @@ A stream [`Arrow.Writer`](@ref) created with `dictreplacement=true` instead repl
 dictionary with the next table's own values. The schema then declares the
 DictionaryReplacement feature, which some readers (nanoarrow) refuse.
 
+## Run-end encoding
+
+[`Arrow.RunEndEncode`](@ref) marks a column to store each run of identical neighbouring
+values once, with the row it ends at. It suits sorted columns and values that change
+rarely, such as a sensor's state.
+
+```@example writing
+Arrow.write(path, (state=Arrow.RunEndEncode(["on", "on", "on", "off"]), id=1:4))
+Arrow.Table(path).state
+```
+
+Any type that writes as a plain column can be run-end encoded. Arrow compares values
+as stored. Consecutive `missing`s form one run, while `0.0` and `-0.0` form separate
+runs. Runs start over in each record batch. Run ends are `Int32`s, so a batch can
+hold at most `typemax(Int32)` rows.
+
+The marker takes precedence over `dictencode`. With an [`Arrow.Writer`](@ref), the
+first table fixes the encoding for later tables, whether or not they carry the marker.
+
+The column reads as an [`Arrow.RunEndEncoded`](@ref) column per record batch, or as a
+plain `Vector` when its values convert as they are read (`Symbol`s, `UUID`s). Rewriting
+its table keeps the encoding. PyArrow supports run-end encoding and Polars 2.2 does not.
+
 ## Write in parts
 
 [`Arrow.Writer`](@ref) writes one output from several tables, such as batches that do

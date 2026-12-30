@@ -55,6 +55,7 @@ Arrow.Writer
 Arrow.append
 Arrow.tobuffer
 Arrow.DictEncode
+Arrow.RunEndEncode
 ```
 
 ## Column and value types

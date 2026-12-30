@@ -3554,65 +3554,92 @@ function _validatemapphysicalkeys(
 end
 
 function _retainedree(f::AC.Field, v::AbstractVector, context::_WriterContext)
-    t = f.type::AC.RunEndEncodedType
     length(f.children) == 2 ||
         throw(ArgumentError("column $(f.name) retained REE descriptor needs two children"))
     runfield, valuefield = f.children
-    runtype = runfield.type
-    runtype isa AC.IntType ||
+    runfield.type isa AC.IntType ||
         throw(ArgumentError("column $(f.name) retained REE run ends must be integers"))
-    RT = AC.juliatype(runtype)
+    children, d = _runendparts(f.name, runfield, valuefield, Any, v, context)
+    return _retainedfield(f; children), d
+end
+
+"A fresh run-end encoded column (`Arrow.RunEndEncode`), with Int32 run ends as pyarrow writes."
+function _runendpart(name::String, v::AbstractVector, context::_WriterContext)
+    runfield = AC.Field("run_ends", AC.IntType(32, true); nullable=false)
+    children, d = _runendparts(name, runfield, "values", _eltypeof(v), v, context)
+    # Run-end encoded data has no validity of its own: its values hold the nulls.
+    return AC.Field(name, d.type; nullable=children[2].nullable, children), d
+end
+
+"""
+The child fields and data of `v` run-end encoded, its values built under
+`valuespec` (a retained field, or a fresh one's name) from a vector of `E`.
+"""
+function _runendparts(name, runfield::AC.Field, valuespec, E::Type, v, context)
+    RT = AC.juliatype(runfield.type)
     length(v) <= typemax(RT) ||
-        throw(ArgumentError("column $(f.name) length exceeds its retained run-end type"))
-    if v isa RunEndEncoded
-        # A run-end column read from Arrow keeps its runs: those over its rows,
-        # each cut to them.
-        lo = searchsortedfirst(v.runends, v.offset + 1)
-        hi = searchsortedfirst(v.runends, v.offset + v.len)
-        runends = RT[RT(min(v.runends[r], v.offset + v.len) - v.offset) for r = lo:hi]
-        runvalues = v.len == 0 ? v.values[1:0] : v.values[lo:hi]
-    else
-        runends = RT[]
-        runvalues = Any[]
-        for (i, x) in enumerate(v)
-            # Logical `isequal` may intentionally coarsen a custom type. Only
-            # the non-overridable `===` relation is safe for run coalescing.
-            if isempty(runvalues) || x !== last(runvalues)
-                push!(runvalues, x)
-                push!(runends, RT(i))
-            else
-                runends[end] = RT(i)
-            end
-        end
-    end
-    rebuiltvaluefield, valuedata = _constructpart(valuefield, runvalues; context)
-    # Neighbouring runs whose values are stored alike are one run.
-    selected = Int[]
-    ends = RT[]
-    previous = nothing
-    for i = 1:(valuedata.len)
-        key = _storedkey(rebuiltvaluefield, valuedata, Int64(i))
-        if i > 1 && isequal(key, previous)
-            ends[end] = runends[i]
-        else
-            push!(selected, i)
-            push!(ends, runends[i])
-        end
-        previous = key
-    end
-    if length(selected) < valuedata.len
-        valuedata = _takerows(rebuiltvaluefield, valuedata, selected)
-        runends = ends
-    end
-    rebuiltrunfield, runenddata = _constructpart(runfield, runends; context)
+        throw(ArgumentError("column $name length exceeds its run-end type $RT"))
+    # The run search compiles for the column's own type (see `_uninferred`).
+    runends, runvalues = _uninferred(_runs, RT, E, v)::Tuple
+    valuefield, valuedata = _constructpart(valuespec, runvalues; context)
+    valuedata = _uninferred(
+        _mergeruns!,
+        valuefield.type,
+        valuefield,
+        valuedata,
+        runends,
+    )::AC.ArrayData
+    builtrunfield, runenddata = _constructpart(runfield, runends; context)
     d = AC.ArrayData(
-        t,
+        AC.RunEndEncodedType(),
         length(v),
         AC.BufferSlice[];
         children=AC.ArrayData[runenddata, valuedata],
         nullcount=0,
     )
-    return _retainedfield(f; children=AC.Field[rebuiltrunfield, rebuiltvaluefield]), d
+    return AC.Field[builtrunfield, valuefield], d
+end
+
+# Keep the first value and last end of neighbouring runs stored alike.
+function _mergeruns!(t, f, d, ends)
+    selected = Int[]
+    for i = 2:(d.len)
+        if _poolvalueequal(t, f, d, i - 1, d, i)
+            isempty(selected) && append!(selected, 1:(i - 1))
+        elseif isempty(selected)
+            continue
+        else
+            push!(selected, i)
+        end
+        ends[length(selected)] = ends[i]
+    end
+    isempty(selected) && return d
+    resize!(ends, length(selected))
+    return _takerows(f, d, selected)
+end
+
+"The run ends of `v`, as `RT`s, and each run's value, in a vector of `E`."
+function _runs(::Type{RT}, ::Type{E}, v::AbstractVector) where {RT,E}
+    runends, runvalues = RT[], E[]
+    for (i, x) in enumerate(v)
+        # Logical `isequal` may intentionally coarsen a custom type. Only
+        # the non-overridable `===` relation is safe for run coalescing.
+        if isempty(runvalues) || x !== @inbounds(runvalues[end])
+            push!(runvalues, x)
+            push!(runends, RT(i))
+        else
+            runends[end] = RT(i)
+        end
+    end
+    return runends, runvalues
+end
+# A run-end column read from Arrow keeps its runs: those over its rows, each cut
+# to them.
+function _runs(::Type{RT}, ::Type, v::RunEndEncoded) where {RT}
+    v.len == 0 && return RT[], v.values[1:0]
+    lo = searchsortedfirst(v.runends, v.offset + 1)
+    hi = searchsortedfirst(v.runends, v.offset + v.len)
+    return RT[min(v.runends[r], v.offset + v.len) - v.offset for r = lo:hi], v.values[lo:hi]
 end
 
 "Construct one part under a retained Field: descriptor, nullability, metadata."
@@ -4154,9 +4181,10 @@ function _refpoolhint(x::AbstractVector, pool)
     mapped = ArrowTypes.ArrowType(T) !== T || ArrowTypes.arrowname(T) !== Symbol()
     if !mapped
         if all(v -> v === missing, pool)
-            # With no level to unwrap, use only a concrete inferred type.
+            # With no level to unwrap, use only an inferred type that names
+            # concrete types: one, or a union of them.
             U = Base.promote_op(DataAPI.unwrap, T)
-            U !== T && isconcretetype(U) && return U[], true
+            U !== T && all(isconcretetype, Base.uniontypes(U)) && return U[], true
         elseif _uninferred(any, v -> v !== missing && DataAPI.unwrap(v) !== v, pool)::Bool
             return [DataAPI.unwrap(v) for v in pool if v !== missing], true
         end
@@ -4251,12 +4279,19 @@ function _constructcolumnparts(
         return _withfieldmetadata(_retainedfield(retained), metadata), int8data
     end
     fieldname = String(name)
-    values = _dictsource(v)
+    runs = v isa RunEndEncode
+    values = runs ? v.data : _dictsource(v)
     refpool = _refpool(values)
     dictintent =
         (retained !== nothing && retained.type isa AC.DictionaryType) ||
         v isa DictEncode ||
-        (refpools && retained === nothing && refpool !== nothing && !_uuidvalues(v))
+        (
+            refpools &&
+            !runs &&
+            retained === nothing &&
+            refpool !== nothing &&
+            !_uuidvalues(v)
+        )
     # A dictionary's pool outlives its batch, so it never takes reused buffers.
     context =
         _WriterContext(fieldname; stringview, largelists, pool=dictintent ? nothing : pool)
@@ -4284,6 +4319,7 @@ function _constructcolumnparts(
             values,
             retained,
             context,
+            runs,
         )::Tuple{AC.Field,AC.ArrayData}
     return _withfieldmetadata(field, metadata), data
 end
@@ -4444,7 +4480,7 @@ function _dictcolumnparts(name, values, poolhint, retained, growable, ordered, c
 end
 
 "A non-dictionary column of `_constructcolumnparts`: its field and data."
-function _plaincolumnparts(fieldname, part, retained, context)
+function _plaincolumnparts(fieldname, part, retained, context, runs::Bool)
     narrowed =
         retained === nothing ? _narrowabstractcolumn(fieldname, part, context) : nothing
     try
@@ -4452,6 +4488,7 @@ function _plaincolumnparts(fieldname, part, retained, context)
         # from part of them can split one declared nullable Tuple child into
         # incompatible Int and Null Fields.
         retained === nothing || return _constructpart(retained, part; context)
+        runs && return _runendpart(fieldname, something(narrowed, part), context)
         return _constructpart(
             fieldname,
             something(narrowed, part);
