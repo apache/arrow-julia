@@ -21,6 +21,7 @@ struct Person
     id::Int
     name::String
 end
+ArrowTypes.fromarrow(::Type{Tuple{Person}}, row) = (ArrowTypes.fromarrow(Person, row),)
 
 # Keep these fixtures at top level. Julia 1.0 does not permit type definitions
 # inside the local scope introduced by `@testset`.
@@ -36,6 +37,17 @@ end
 ArrowTypes.ArrowType(::Type{DateTimeTZ}) = Timestamp
 ArrowTypes.toarrow(x::DateTimeTZ) = Timestamp{Symbol(x.tz)}(x.instant)
 ArrowTypes.default(::Type{DateTimeTZ}) = DateTimeTZ(0, "UTC")
+ArrowTypes.arrowmetadata(::Type{Timestamp{TZ}}) where {TZ} = String(TZ)
+
+struct WrappedSet <: AbstractSet{Int}
+    values::Set{Int}
+end
+ArrowTypes.fromarrow(::Type{WrappedSet}, x) = WrappedSet(Set(x.values))
+
+struct ByteCount
+    n::Int
+end
+ArrowTypes.fromarrow(::Type{ByteCount}, ptr, len) = ByteCount(len)
 
 @testset "ArrowTypes" begin
     @test ArrowTypes.ArrowKind(MyInt) == ArrowTypes.PrimitiveKind()
@@ -54,6 +66,8 @@ ArrowTypes.default(::Type{DateTimeTZ}) = DateTimeTZ(0, "UTC")
     @test ArrowTypes.arrowmetadata(Int) == ""
     @test ArrowTypes.arrowmetadata(Union{Nothing,Int}) == ""
     @test ArrowTypes.arrowmetadata(Union{Missing,Int}) == ""
+    @test ArrowTypes.arrowmetadata(Union{Missing,Nothing,Timestamp{:UTC}}) == "UTC"
+    @test ArrowTypes.arrowname(Union{Missing,Nothing,Symbol}) == ArrowTypes.SYMBOL
 
     @test ArrowTypes.JuliaType(1) === nothing
     @test ArrowTypes.JuliaType(1, Int) === nothing
@@ -61,17 +75,26 @@ ArrowTypes.default(::Type{DateTimeTZ}) = DateTimeTZ(0, "UTC")
 
     @test ArrowTypes.fromarrow(Int, 1) === 1
     @test ArrowTypes.fromarrow(Person, 1, "bob") == Person(1, "bob")
+    @test ArrowTypes.fromarrow(Union{Missing,Person}, 1, "bob") == Person(1, "bob")
     @test ArrowTypes.fromarrow(Union{Int,Missing}, missing) === missing
     @test ArrowTypes.fromarrow(Union{Int,Missing}, 1) === 1
     @test ArrowTypes.fromarrow(Union{Float64,Missing}, 1) === 1.0
 
     @test ArrowTypes.ArrowKind(Missing) == ArrowTypes.NullKind()
     @test ArrowTypes.ArrowKind(Nothing) == ArrowTypes.NullKind()
+    @test ArrowTypes.fromarrow(Missing, missing) === missing
+    @test ArrowTypes.arrowname(Missing) == Symbol()
+    @test ArrowTypes.arrowmetadata(Missing) == ""
+    @test ArrowTypes.arrowmetadata(Nothing) == ""
     @test ArrowTypes.ArrowType(Nothing) == Missing
     @test ArrowTypes.toarrow(nothing) === missing
     @test ArrowTypes.arrowname(Nothing) == ArrowTypes.NOTHING
     @test ArrowTypes.JuliaType(Val(ArrowTypes.NOTHING)) == Nothing
     @test ArrowTypes.fromarrow(Nothing, missing) === nothing
+    @test ArrowTypes.ArrowType(Union{Missing,Nothing}) == Missing
+    @test ArrowTypes.arrowname(Union{Missing,Nothing}) == ArrowTypes.NOTHING
+    @test ArrowTypes.arrowmetadata(Union{Missing,Nothing}) == ""
+    @test ArrowTypes.default(Union{Missing,Nothing}) === missing
 
     @test ArrowTypes.ArrowKind(Int) == ArrowTypes.PrimitiveKind()
     @test ArrowTypes.ArrowKind(Float64) == ArrowTypes.PrimitiveKind()
@@ -90,16 +113,32 @@ ArrowTypes.default(::Type{DateTimeTZ}) = DateTimeTZ(0, "UTC")
     @test ArrowTypes.ArrowKind(String) == ArrowTypes.ListKind{true}()
     @test ArrowTypes.ArrowKind(Base.CodeUnits) == ArrowTypes.ListKind{true}()
 
-    hey = collect(b"hey")
-    @test ArrowTypes.fromarrow(String, pointer(hey), 3) == "hey"
-    @test ArrowTypes.fromarrow(Base.CodeUnits, pointer(hey), 3) == b"hey"
-    @test ArrowTypes.fromarrow(Union{Base.CodeUnits,Missing}, pointer(hey), 3) == b"hey"
+    cu = codeunits("hey")
+    hey = collect(cu)
+    GC.@preserve hey begin
+        ptr = pointer(hey)
+        @test ArrowTypes.fromarrow(String, ptr, 3) == "hey"
+        @test ArrowTypes.fromarrow(Symbol, ptr, 3) == :hey
+        @test ArrowTypes.fromarrow(Base.CodeUnits, ptr, 3) == cu
+        @test ArrowTypes.fromarrow(Union{Base.CodeUnits,Missing}, ptr, 3) == cu
+        @test ArrowTypes.fromarrow(ByteCount, ptr, 3) === ByteCount(3)
+        @test ArrowTypes.fromarrow(Union{Missing,ByteCount}, ptr, 3) === ByteCount(3)
+    end
+    for T in (Base.CodeUnits, typeof(cu))
+        @test ArrowTypes.fromarrow(T, cu) === cu
+        @test ArrowTypes.fromarrow(T, hey)::typeof(cu) == cu
+        @test ArrowTypes.fromarrow(Union{Missing,T}, missing) === missing
+        @test ArrowTypes.fromarrow(Union{Missing,T}, cu) === cu
+    end
+    @test hey == cu
+    @test ArrowTypes.fromarrow(typeof(cu), view(hey, 1:2)) == b"he"
+    sub = codeunits(SubString("hey", 1, 2))
+    @test ArrowTypes.fromarrow(typeof(sub), "he") isa typeof(sub)
 
     @test ArrowTypes.ArrowType(Symbol) == String
     @test ArrowTypes.toarrow(:hey) == "hey"
     @test ArrowTypes.arrowname(Symbol) == ArrowTypes.SYMBOL
     @test ArrowTypes.JuliaType(Val(ArrowTypes.SYMBOL)) == Symbol
-    @test ArrowTypes.fromarrow(Symbol, pointer(hey), 3) == :hey
 
     @test ArrowTypes.ArrowKind(Vector{Int}) == ArrowTypes.ListKind()
     @test ArrowTypes.ArrowKind(Set{Int}) == ArrowTypes.ListKind()
@@ -108,6 +147,10 @@ ArrowTypes.default(::Type{DateTimeTZ}) = DateTimeTZ(0, "UTC")
     @test ArrowTypes.arrowname(Set{Int}) == ArrowTypes.SET
     @test ArrowTypes.JuliaType(Val(ArrowTypes.SET), Vector{Int}) == Set{Int}
     @test ArrowTypes.fromarrow(Set{Int}, [1, 2, 3]) == Set([1, 2, 3])
+    s = Set([1])
+    @test ArrowTypes.fromarrow(Set{Int}, s) === s
+    @test ArrowTypes.fromarrow(Set{Int}, (a=1, b=1)) == s
+    @test ArrowTypes.fromarrow(Union{Missing,WrappedSet}, (values=[1],)).values == s
 
     K = ArrowTypes.ArrowKind(NTuple{3,UInt8})
     @test ArrowTypes.gettype(K) == UInt8
@@ -144,6 +187,8 @@ ArrowTypes.default(::Type{DateTimeTZ}) = DateTimeTZ(0, "UTC")
     @test ArrowTypes.ArrowKind(NamedTuple) == ArrowTypes.StructKind()
     @test ArrowTypes.fromarrow(typeof(nt), nt) === nt
     @test ArrowTypes.fromarrow(Person, nt) == Person(1, "bob")
+    @test ArrowTypes.fromarrow(Any, nt) === nt
+    @test ArrowTypes.fromarrow(Union{Missing,Person}, nt) == Person(1, "bob")
     @test ArrowTypes.ArrowKind(Tuple) == ArrowTypes.StructKind()
     @test ArrowTypes.ArrowKind(Tuple{}) == ArrowTypes.StructKind()
     @test ArrowTypes.arrowname(Tuple{Int,String}) == ArrowTypes.TUPLE
@@ -153,6 +198,8 @@ ArrowTypes.default(::Type{DateTimeTZ}) = DateTimeTZ(0, "UTC")
         NamedTuple{(Symbol("1"), Symbol("2")),Tuple{Int,String}},
     ) == Tuple{Int,String}
     @test ArrowTypes.fromarrow(Tuple{Int,String}, nt) == (1, "bob")
+    @test ArrowTypes.fromarrow(Tuple{Person}, nt) == (Person(1, "bob"),)
+    @test ArrowTypes.fromarrow(Union{Missing,Tuple{Int,String}}, nt) == (1, "bob")
     @test ArrowTypes.fromarrow(Union{Missing,typeof(nt)}, nt) == nt
     # #461
     @test ArrowTypes.default(Tuple{}) == ()

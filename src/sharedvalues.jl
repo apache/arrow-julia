@@ -23,10 +23,7 @@ _decimalhost(t::AC.DecimalType) =
     DataDecimals.Decimal{t.precision,t.scale,_decimalstorage(t)}
 _rawdeclaredbasetype(t::AC.DecimalType) =
     t.bits == 32 ? Int32 : t.bits == 64 ? Int64 : Vector{UInt8}
-_rawdeclaredbasetype(t::AC.IntervalType) =
-    t.unit == AC.YEAR_MONTH ? Int32 :
-    t.unit == AC.DAY_TIME ? NamedTuple{(:days, :millis),Tuple{Int32,Int32}} :
-    NamedTuple{(:months, :days, :nanos),Tuple{Int32,Int32,Int64}}
+_rawdeclaredbasetype(t::AC.IntervalType) = AC.juliatype(t)
 
 function _bytescoefficient(::Type{T}, x::AbstractVector{UInt8}) where {T}
     U = unsigned(T)
@@ -95,15 +92,54 @@ function _shareddecimalraw(t::AC.DecimalType, x::DataDecimals.AbstractDecimal)
     return UInt8[(u >> (8 * i)) & 0xff for i = 0:(t.bits ÷ 8 - 1)]
 end
 
-# Public values the writer lowers into interval storage.
-const _IntervalValue = Union{Durations.Duration,Dates.Month,Dates.Year}
+# Lower public values, leaving already lowered intervals alone.
+_sharedintervalraw(t, x, name) = x
 
-function _sharedintervalraw(t::AC.IntervalType, x::Union{Dates.Month,Dates.Year})
+function _sharedintervalraw(t::AC.IntervalType, x::Union{Dates.Month,Dates.Year}, name)
     t.unit == AC.YEAR_MONTH && return Int32(_periodmonths(x))
-    return _sharedintervalraw(t, Durations.Duration(Int32(_periodmonths(x)), 0, 0))
+    return _sharedintervalraw(t, Durations.Duration(Int32(_periodmonths(x)), 0, 0), name)
 end
 
-function _sharedintervalraw(t::AC.IntervalType, x::Durations.Duration)
+# Dates.periods has abstract elements. Keep each sum concrete and wide until
+# components have cancelled, and count whole days separately from 24 hours.
+function _compoundduration(x::Dates.CompoundPeriod, name)
+    months = days = nanos = Int128(0)
+    for p in Dates.periods(x)
+        if p isa Union{Dates.Year,Dates.Quarter,Dates.Month}
+            scale = p isa Dates.Year ? 12 : p isa Dates.Quarter ? 3 : 1
+            months = Base.checked_add(months, Int128(Dates.value(p)) * scale)
+        elseif p isa Union{Dates.Week,Dates.Day}
+            days =
+                Base.checked_add(days, Int128(Dates.value(p)) * (p isa Dates.Week ? 7 : 1))
+        else
+            n = _periodnanos(p)
+            n === nothing && throw(
+                ArgumentError(
+                    "column $name contains an unsupported period of type $(typeof(p))",
+                ),
+            )
+            nanos = Base.checked_add(nanos, n)
+        end
+    end
+    return Durations.Duration(months, days, nanos)
+end
+
+function _sharedintervalraw(t::AC.IntervalType, x::Dates.CompoundPeriod, name)
+    duration = try
+        _compoundduration(x, name)
+    catch e
+        e isa Union{InexactError,OverflowError} || rethrow()
+        throw(
+            ArgumentError(
+                "column $name contains $x, which does not fit an Arrow interval with Int32 " *
+                "months, Int32 days, and Int64 nanoseconds",
+            ),
+        )
+    end
+    return _sharedintervalraw(t, duration, name)
+end
+
+function _sharedintervalraw(t::AC.IntervalType, x::Durations.Duration, name)
     if t.unit == AC.YEAR_MONTH
         iszero(x.days) && iszero(x.nanoseconds) ||
             throw(ArgumentError("year-month interval cannot hold days or nanoseconds"))
@@ -121,7 +157,7 @@ end
 # storage type, as pyarrow, Polars, and DuckDB write them: Arrow 2.x and
 # readers on Arrow C++ before 18.0 do not read decimal32/64. A rewrite of an
 # Arrow column keeps its retained width.
-function _constructsharedpart(name, v, ::Type{D}) where {D<:DataDecimals.Decimal}
+function _constructdecimalpart(name, v, ::Type{D}) where {D<:DataDecimals.Decimal}
     isconcretetype(D) || throw(
         ArgumentError(
             isempty(v) ?
@@ -136,10 +172,4 @@ function _constructsharedpart(name, v, ::Type{D}) where {D<:DataDecimals.Decimal
     f = AC.Field(name, t; nullable=Missing <: _eltypeof(v))
     # `v`'s type is known at run time; see `_uninferred`.
     return _uninferred(_retaineddecimal, f, v)::Tuple{AC.Field,AC.ArrayData}
-end
-function _constructsharedpart(name, v, ::Type{Durations.Duration})
-    t = AC.IntervalType(AC.MONTH_DAY_NANO)
-    f = AC.Field(name, t; nullable=Missing <: _eltypeof(v))
-    # `v`'s type is known at run time; see `_uninferred`.
-    return _uninferred(_retainedinterval, f, v)::Tuple{AC.Field,AC.ArrayData}
 end

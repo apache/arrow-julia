@@ -84,8 +84,12 @@ Base.@nospecializeinfer function _nativepart(
                 "(Int64[] or String[], say)",
             ),
         )
-    elseif T <: Union{DataDecimals.Decimal,Durations.Duration}
-        return _uninferred(_constructsharedpart, name, v, T)
+    elseif T <: DataDecimals.Decimal
+        return _uninferred(_constructdecimalpart, name, v, T)
+    elseif T <: Union{Durations.Duration,Dates.CompoundPeriod}
+        t = AC.IntervalType(AC.MONTH_DAY_NANO)
+        f = AC.Field(name, t; nullable=Missing <: _eltypeof(v))
+        return _uninferred(_retainedinterval, f, v, context)
     elseif T <: Durations.Timestamp
         isconcretetype(T) || throw(
             ArgumentError(
@@ -800,9 +804,11 @@ function _structpart(spec, v::AbstractVector, context)
     present = Bool[x !== missing for x in v]
     nc = count(!, present)
     _checknulls(spec, nc)
-    # Retained rows are typed NamedTuples with the field's names, or rows
-    # materialized under labels (ordered `Pair` vectors).
-    typed = R <: NamedTuple && isconcretetype(R) || !(spec isa AC.Field)
+    # Older streams wrote CompoundPeriod as a struct with a periods list.
+    # Other scalar types must not match a struct by their internal field names.
+    typed =
+        !(spec isa AC.Field) ||
+        isconcretetype(R) && R <: Union{NamedTuple,Tuple,Dates.CompoundPeriod}
     if spec isa AC.Field
         typed ? _checkrownames(spec, R) : _validateretainedstructrows(spec, v)
     end
@@ -2022,6 +2028,7 @@ _arrowtypesnativetype(T) =
         Dates.DateTime,
         Dates.Time,
         Dates.Period,
+        Dates.CompoundPeriod,
         DataDecimals.Decimal,
         Durations.Duration,
         Durations.Timestamp,
@@ -3095,7 +3102,7 @@ _dictindextype(n::Integer) =
 
 # Whether a column's categories are ordered: a read dictionary column's flag,
 # a CategoricalArray's (the CategoricalArrays extension), else false.
-_isordered(::AbstractVector) = false
+_isordered(::AbstractArray) = false
 _isordered(x::SubArray) = _isordered(parent(x))
 _isordered(x::DictEncode) = _isordered(x.data)
 _isordered(x::DictEncoded) = x.ordered
@@ -3441,40 +3448,19 @@ function _retaineddecimal(f::AC.Field, v::AbstractVector)
     return _retainedfield(f), d
 end
 
-function _retainedinterval(f::AC.Field, v::AbstractVector)
+function _retainedinterval(f::AC.Field, v::AbstractVector, context)
     t = f.type::AC.IntervalType
-    v = [x isa _IntervalValue ? _sharedintervalraw(t, x) : x for x in v]
-    present = _retainedvalidity(f, v)
-    if t.unit == AC.YEAR_MONTH
-        values = Int32[
-            x === missing ? Int32(0) :
-            x isa Int32 ? x :
-            throw(ArgumentError("column $(f.name) must contain Int32 intervals")) for
-            x in v
-        ]
-    elseif t.unit == AC.DAY_TIME
-        T = NamedTuple{(:days, :millis),Tuple{Int32,Int32}}
-        values = T[
-            x === missing ? T((0, 0)) :
-            x isa T ? x :
-            throw(ArgumentError("column $(f.name) must contain $T intervals")) for
-            x in v
-        ]
-    else
-        T = NamedTuple{(:months, :days, :nanos),Tuple{Int32,Int32,Int64}}
-        values = T[
-            x === missing ? T((0, 0, 0)) :
-            x isa T ? x :
-            throw(ArgumentError("column $(f.name) must contain $T intervals")) for
-            x in v
-        ]
+    name = _errname(context, f.name)
+    blank = _sharedintervalraw(t, zero(Durations.Duration), name)
+    function lower(x)
+        raw = _sharedintervalraw(t, x, name)
+        raw isa typeof(blank) ||
+            throw(ArgumentError("column $name must contain $(typeof(blank)) intervals"))
+        return raw
     end
-    d = AC.ArrayData(
-        t,
-        length(v),
-        [AC._bitmapbuffer(present), AC._databuffer(values)];
-        nullcount=count(!, present),
-    )
+    values, validity, nc = _nullablevalues(typeof(blank), v, blank, lower)
+    _checknulls(f, nc)
+    d = AC.ArrayData(t, length(v), [validity, AC._databuffer(values)]; nullcount=nc)
     return _retainedfield(f), d
 end
 
@@ -3739,8 +3725,6 @@ _retainedview(f::AC.Field, v::AbstractVector, ::_WriterContext) = _retainedview(
 _retainedfixedbytes(f::AC.Field, v::AbstractVector, ::_WriterContext) =
     _retainedfixedbytes(f, v)
 _retaineddecimal(f::AC.Field, v::AbstractVector, ::_WriterContext) = _retaineddecimal(f, v)
-_retainedinterval(f::AC.Field, v::AbstractVector, ::_WriterContext) =
-    _retainedinterval(f, v)
 
 "One part under a retained field: the identity check, then the type's builder."
 function _constructretainedpart(f::AC.Field, v::AbstractVector, context::_WriterContext)
@@ -3979,9 +3963,9 @@ function _widenedtype(T::Type, S::Type)
 end
 
 "One value pool: keep a retained prefix exactly and append new categories."
-function _dictionarypool(v::AbstractVector, retainedpool; writetype=nothing)
+function _dictionarypool(v::AbstractVector, retainedpool)
     if retainedpool === nothing
-        T = writetype === nothing ? Base.nonmissingtype(_eltypeof(v)) : writetype
+        T = Base.nonmissingtype(_eltypeof(v))
         T === Union{} && throw(
             ArgumentError(
                 "cannot infer a dictionary value type from empty or all-missing columns",
@@ -4050,9 +4034,10 @@ rows) when its pool is the first `prefix` categories of `hint`, else nothing.
 """
 function _dictcodes(v, hint, prefix::Int)
     hint === nothing && return nothing
-    parentcol, rows = v isa SubArray ? (parent(v), only(parentindices(v))) : (v, nothing)
-    parentcol isa DictEncoded && (rows === nothing || rows isa UnitRange{Int}) ||
-        return nothing
+    parentcol = v isa SubArray ? parent(v) : v
+    parentcol isa DictEncoded || return nothing
+    rows = v isa SubArray ? only(parentindices(v)) : nothing
+    rows === nothing || rows isa UnitRange{Int} || return nothing
     pool = parentcol.pool
     length(pool) <= prefix || return nothing
     for i in eachindex(pool)
@@ -4135,16 +4120,16 @@ function _withfieldmetadata(f::AC.Field, metadata::Vector{Pair{String,String}})
     )
 end
 
-# A column with a DataAPI ref pool (a PooledArray or CategoricalArray, say) is
-# written dictionary-encoded, as Arrow 2.x did: its pool, in pool order and
-# with unused entries, starts the Arrow dictionary. `refpools=false` writes
-# such a column as its values instead (a later table's column whose schema
-# field is not a dictionary).
-_hasrefpool(x::AbstractVector) =
-    DataAPI.refpool(x) !== nothing &&
-    DataAPI.refarray(x) !== x &&
-    Base.nonmissingtype(_eltypeof(x)) !== Union{}
-_hasrefpool(::Any) = false
+# A record batch may be a view of a pooled vector whose DataAPI methods
+# apply only to the parent. Its rows still use the parent's categories.
+function _refpool(x::AbstractVector)
+    pool = DataAPI.refpool(x)
+    pool === nothing && return x isa SubArray ? _refpool(parent(x)) : nothing
+    DataAPI.refarray(x) === x && return nothing
+    return Base.nonmissingtype(_eltypeof(x)) === Union{} ? nothing : pool
+end
+_refpool(::Any) = nothing
+_hasrefpool(x) = _refpool(x) !== nothing
 
 # Whether a column holds UUIDs (an abstract one, only UUIDs and missing
 # values), which a pooled column or `dictencode` writes unencoded: pyarrow
@@ -4161,26 +4146,37 @@ _onlyuuids(x) =
     all(y -> y === missing || y isa UUIDs.UUID, x) && any(y -> y isa UUIDs.UUID, x)
 
 """
-The values and category pool of a ref-pool column. Pool values that are
-wrappers without an ArrowTypes.jl mapping (CategoricalArrays' values) unwrap
-through `DataAPI.unwrap`; a mapped element type keeps its values so its
-ArrowTypes.jl lowering applies.
+The non-null categories in pool order and whether to unwrap the rows too.
+An ArrowTypes.jl mapping takes precedence over `DataAPI.unwrap`.
 """
-function _refpoolvalues(x::AbstractVector)
+function _refpoolhint(x::AbstractVector, pool)
     T = Base.nonmissingtype(_eltypeof(x))
     mapped = ArrowTypes.ArrowType(T) !== T || ArrowTypes.arrowname(T) !== Symbol()
-    pool = DataAPI.refpool(x)
-    unwrap =
-        !mapped &&
-        _uninferred(any, v -> v !== missing && DataAPI.unwrap(v) !== v, pool)::Bool
-    values = unwrap ? [DataAPI.unwrap(v) for v in x] : x
-    hint = Base.nonmissingtype(_eltypeof(values))[]
-    # Iterate: CategoricalArrays' ref pool is indexed from zero.
-    for v in pool
-        v === missing || push!(hint, unwrap ? DataAPI.unwrap(v) : v)
+    if !mapped
+        if all(v -> v === missing, pool)
+            # With no level to unwrap, use only a concrete inferred type.
+            U = Base.promote_op(DataAPI.unwrap, T)
+            U !== T && isconcretetype(U) && return U[], true
+        elseif _uninferred(any, v -> v !== missing && DataAPI.unwrap(v) !== v, pool)::Bool
+            return [DataAPI.unwrap(v) for v in pool if v !== missing], true
+        end
     end
-    return values, hint
+    # Iterate: CategoricalArrays' ref pool is indexed from zero.
+    return T[v for v in pool if v !== missing], false
 end
+
+function _refpoolvalues(x::AbstractVector, pool)
+    hint, unwrap = _refpoolhint(x, pool)
+    unwrap || return x, hint
+    # A batch may see just one type of level, or only missing values.
+    U = eltype(hint)
+    _abstractnonnative(U) && (U = _observedtype(hint))
+    S = Missing <: _eltypeof(x) ? Union{Missing,U} : U
+    return _unwraprows(S, x), hint
+end
+
+# Specialize the row loop on the type determined from the pool.
+_unwraprows(::Type{S}, x) where {S} = S[DataAPI.unwrap(v) for v in x]
 
 """
 Construct one logical column of a record batch.
@@ -4255,33 +4251,37 @@ function _constructcolumnparts(
         return _withfieldmetadata(_retainedfield(retained), metadata), int8data
     end
     fieldname = String(name)
+    values = _dictsource(v)
+    refpool = _refpool(values)
     dictintent =
         (retained !== nothing && retained.type isa AC.DictionaryType) ||
         v isa DictEncode ||
-        (refpools && retained === nothing && _hasrefpool(v) && !_uuidvalues(v))
+        (refpools && retained === nothing && refpool !== nothing && !_uuidvalues(v))
     # A dictionary's pool outlives its batch, so it never takes reused buffers.
     context =
         _WriterContext(fieldname; stringview, largelists, pool=dictintent ? nothing : pool)
     # A ref-pool column written as its values still unwraps them.
-    !dictintent && _hasrefpool(v) && (v = first(_uninferred(_refpoolvalues, v)::Tuple))
+    if refpool !== nothing
+        values, hint = _uninferred(_refpoolvalues, values, refpool)::Tuple
+        poolhint === nothing && (poolhint = hint)
+    end
     # Built by calls this function does not infer (see `_uninferred`).
     field, data =
         dictintent ?
         _uninferred(
             _dictcolumnparts,
-            name,
             fieldname,
-            v,
+            values,
             poolhint,
             retained,
             growable,
+            retained === nothing && _uninferred(_isordered, v)::Bool,
             context,
         )::Tuple{AC.Field,AC.ArrayData} :
         _uninferred(
             _plaincolumnparts,
-            name,
             fieldname,
-            v,
+            values,
             retained,
             context,
         )::Tuple{AC.Field,AC.ArrayData}
@@ -4289,12 +4289,7 @@ function _constructcolumnparts(
 end
 
 "A dictionary column of `_constructcolumnparts`: its field and data."
-function _dictcolumnparts(name, fieldname, part, poolhint, retained, growable, context)
-    values = part isa DictEncode ? (part::DictEncode).data : part
-    if _hasrefpool(values)
-        values, hint = _uninferred(_refpoolvalues, values)::Tuple
-        poolhint === nothing && (poolhint = hint)
-    end
+function _dictcolumnparts(name, values, poolhint, retained, growable, ordered, context)
     retainedvaluefield = nothing
     retainedtarget = nothing
     if retained !== nothing
@@ -4396,7 +4391,7 @@ function _dictcolumnparts(name, fieldname, part, poolhint, retained, growable, c
         candidateindices = codes
     end
     candidatevaluefield, candidatevaluedata = if retained === nothing
-        f, d = _constructpart(fieldname, pool; context)
+        f, d = _constructpart(name, pool; context)
         # A dictionary field's extension label is, to pyarrow, the label of the
         # dictionary type itself, which arrow.uuid's storage rules out: pyarrow
         # 25 refuses such a file, its own output included.
@@ -4427,7 +4422,7 @@ function _dictcolumnparts(name, fieldname, part, poolhint, retained, growable, c
     # `indices`' type is known at run time; see `_uninferred`.
     retained === nothing && return _uninferred(
         _newdictfromdata,
-        fieldname,
+        name,
         valuefield,
         valuedata,
         indices;
@@ -4435,8 +4430,7 @@ function _dictcolumnparts(name, fieldname, part, poolhint, retained, growable, c
         # The narrowest index type the categories need; a pool that later
         # tables may extend takes at least Int32, as pyarrow writes.
         indextype=_dictindextype(growable ? max(valuedata.len, 1 << 16) : valuedata.len),
-        # ArrowCategoricalArraysExt adds an `_isordered` method.
-        ordered=_uninferred(_isordered, part)::Bool,
+        ordered,
     )::Tuple{AC.Field,AC.ArrayData}
     return _uninferred(
         _retaineddictfromdata,
@@ -4445,12 +4439,12 @@ function _dictcolumnparts(name, fieldname, part, poolhint, retained, growable, c
         valuedata,
         Int(valuedata.len),
         indices,
-        fieldname,
+        name,
     )::Tuple{AC.Field,AC.ArrayData}
 end
 
 "A non-dictionary column of `_constructcolumnparts`: its field and data."
-function _plaincolumnparts(name, fieldname, part, retained, context)
+function _plaincolumnparts(fieldname, part, retained, context)
     narrowed =
         retained === nothing ? _narrowabstractcolumn(fieldname, part, context) : nothing
     try
