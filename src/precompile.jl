@@ -152,6 +152,7 @@ PrecompileTools.@setup_workload begin
             flatbytes = take!(seekstart(io))
             tbl = Table(flatbytes)
             readall(tbl)
+            show(IOContext(IOBuffer(), :limit => true), MIME"text/plain"(), tbl)
             table === columns && continue
             # Writing what was read, column by column (a DataFrame of a read
             # table hands the writer these columns).

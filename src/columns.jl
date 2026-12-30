@@ -877,7 +877,7 @@ function _forcestrings(p::_PendingStrings)
             # `b`'s type is known at run time; see `_uninferred`.
             build! = (k, _) -> (_buildchunk!(b, k); nothing)
             _uninferred(_foreach, build!, length(b.chunks), p.ntasks)
-            c = _finishbuild(b)
+            c = _finishbuild(b)::AbstractVector
             @atomic :release p.column = c
             # The chunks hold the batches' offsets, decompressed ones included.
             empty!(b.chunks)
