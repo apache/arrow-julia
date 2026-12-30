@@ -199,9 +199,8 @@ function fromarrow(::Type{T}, x) where {T}
     return _fromarrow(T, x)
 end
 
-# Before Julia 1.3, nonmissingtype returns a union with a parametric type, such as
-# Union{Missing,Base.CodeUnits}, unchanged.
-@static if VERSION < v"1.3"
+# On Julia 1.0 and 1.1, nonmissingtype can leave Union{Missing,Base.CodeUnits} unchanged.
+@static if VERSION < v"1.2"
     _nonmissingtype(::Type{T}) where {T} = Core.Compiler.typesubtract(T, Missing)
 else
     const _nonmissingtype = Base.nonmissingtype
