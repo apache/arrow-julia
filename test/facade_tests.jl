@@ -3058,7 +3058,7 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
         Arrow.append(io, (; x=[x, CP()]))
         @test_throws ArgumentError Arrow.append(io, (; x=[y]))
         rows = Arrow.Table(take!(io)).x
-        @test [last(only(row)) for row in rows] == [Dates.periods(x), Dates.periods(x), Period[]]
+        @test only.(rows) == [Dates.periods(x), Dates.periods(x), Period[]]
     end
 
     @testset "canonical extension reads" begin

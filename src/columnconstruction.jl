@@ -806,7 +806,10 @@ end
 _isstructrow(R::Type) =
     isconcretetype(R) && (
         R <: Union{NamedTuple,Tuple,Dates.CompoundPeriod} ||
-        !(R <: Union{Dates.AbstractTime,DataDecimals.Decimal}) && _isreflectedstruct(R)
+        isstructtype(R) &&
+        !(R <: Union{Dates.AbstractTime,Durations.Duration,DataDecimals.Decimal}) &&
+        ArrowTypes.ArrowType(R) === R &&
+        ArrowTypes.ArrowKind(R) isa ArrowTypes.StructKind
     )
 
 function _structpart(spec, v::AbstractVector, context)
@@ -4222,15 +4225,11 @@ end
 # (ArrowTypes.jl's default StructKind mapping), or nothing.
 function _reflectedstructtype(v)
     T = Base.nonmissingtype(_eltypeof(v))
-    return _isreflectedstruct(T) ? T : nothing
+    isconcretetype(T) && isstructtype(T) && !(T <: Union{NamedTuple,Tuple}) ||
+        return nothing
+    ArrowTypes.ArrowType(T) === T && ArrowTypes.arrowname(T) === Symbol() || return nothing
+    return ArrowTypes.ArrowKind(T) isa ArrowTypes.StructKind ? T : nothing
 end
-_isreflectedstruct(T) =
-    isconcretetype(T) &&
-    isstructtype(T) &&
-    !(T <: Union{NamedTuple,Tuple}) &&
-    ArrowTypes.ArrowType(T) === T &&
-    ArrowTypes.arrowname(T) === Symbol() &&
-    ArrowTypes.ArrowKind(T) isa ArrowTypes.StructKind
 
 function _constructcolumnparts(
     name::Symbol,

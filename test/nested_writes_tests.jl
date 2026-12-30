@@ -22,6 +22,7 @@ module NestedWritesTests
 using Test
 using Arrow
 using Dates
+import Durations
 using Tables
 
 const AC = Arrow.AC
@@ -282,8 +283,12 @@ end
     io = Arrow.tobuffer((; x=rows))
     @test_throws ArgumentError Arrow.append(io, (; x=[Day(3)]))
     @test Arrow.Table(take!(io)).x == rows
-    io = Arrow.tobuffer((; x=[(value=UInt128(1),)]))
-    @test_throws ArgumentError Arrow.append(io, (; x=[Base.UUID(1)]))
+    for x in Any[Base.UUID(1), Durations.Duration(1, 2, 3)]
+        T = typeof(x)
+        row = NamedTuple{fieldnames(T)}(ntuple(i -> getfield(x, i), fieldcount(T)))
+        io = Arrow.tobuffer((; x=[row]))
+        @test_throws ArgumentError Arrow.append(io, (; x=[x]))
+    end
 end
 
 @testset "a retained rewrite keeps the source's child names" begin
