@@ -524,8 +524,9 @@ first row is copied (a copy of a column with no rows takes its batch's
 pool): its distinct values, in pool order; duplicate and null entries remap,
 so the PooledArray's invariants hold.
 """
-function _pooledcopy(::Type{T}, chunks, rows=nothing) where {T}
+function _pooledcopy(::Type{T}, chunks, rows=nothing, null=missing) where {T}
     R = _ownedtype(T)
+    owned(x) = x === missing ? null : _ownedpoolvalue(x)
     invpool = Dict{R,UInt32}()
     pool = R[]
     faithful = true
@@ -538,7 +539,7 @@ function _pooledcopy(::Type{T}, chunks, rows=nothing) where {T}
         return k
     end
     remaps = IdDict{Any,Vector{UInt32}}()
-    remapof(v) = get!(() -> UInt32[ref(_ownedpoolvalue(x)) for x in v.pool], remaps, v.pool)
+    remapof(v) = get!(() -> UInt32[ref(owned(x)) for x in v.pool], remaps, v.pool)
     ends = cumsum(Int[length(v) for v in chunks])
     n = rows === nothing ? (isempty(ends) ? 0 : ends[end]) : length(rows)
     refs = Vector{UInt32}(undef, n)
@@ -556,7 +557,7 @@ function _pooledcopy(::Type{T}, chunks, rows=nothing) where {T}
             lastpool = v.pool
         end
         code = @inbounds v.indices[i - (c == 1 ? 0 : ends[c - 1])]
-        refs[k] = code === missing ? ref(missing) : @inbounds remap[Int(code) + 1]
+        refs[k] = code === missing ? ref(null) : @inbounds remap[Int(code) + 1]
     end
     # A copy of an empty batch keeps its pool (a chained column has none empty).
     rows === nothing && n == 0 && foreach(remapof, chunks)
@@ -565,7 +566,7 @@ function _pooledcopy(::Type{T}, chunks, rows=nothing) where {T}
         # Julia's dictionary equality. Copy the values directly in this case.
         return R[
             let j = searchsortedfirst(ends, i)
-                _ownedpoolvalue(chunks[j][i - (j == 1 ? 0 : ends[j - 1])])
+                owned(chunks[j][i - (j == 1 ? 0 : ends[j - 1])])
             end for i in (rows === nothing ? (1:n) : rows)
         ]
     end
@@ -878,6 +879,7 @@ function _forcestrings(p::_PendingStrings)
             build! = (k, _) -> (_buildchunk!(b, k); nothing)
             _uninferred(_foreach, build!, length(b.chunks), p.ntasks)
             c = _finishbuild(b)
+            Nothing <: _eltypeof(p) && (c = _nothingcolumn(c))
             @atomic :release p.column = c
             # The chunks hold the batches' offsets, decompressed ones included.
             empty!(b.chunks)
@@ -1870,14 +1872,22 @@ Base.@propagate_inbounds function Base.getindex(v::_NothingColumn{T}, i::Int) wh
     x = v.data[i]
     return (x === missing ? nothing : x)::T
 end
-# `data` copies and gathers as its own kind of column does, so that strings
-# leave the source's bytes, and a dictionary column stays pooled.
-function Base.copy(v::_NothingColumn{T}) where {T}
-    c = _NothingColumn(_copycolumn(v.data))
-    return c.data isa PooledArrays.PooledArray ? PooledArrays.PooledArray(c) :
-           _copyrows(T, c)
+# Only strings and dictionaries need more than ArrowVector's ordinary row
+# copy. Strings detach from the source, dictionaries keep even unused levels.
+Base.copy(v::_NothingColumn{T,<:_StringColumn}) where {T} =
+    _copyrows(T, _NothingColumn(_compactstrings(v.data)))
+_rowsof(v::_NothingColumn, rows) = _nothingcolumn(_rowsof(v.data, rows))
+
+const _NothingDictionary{T} =
+    _NothingColumn{T,<:Union{DictEncoded,ChainedVector{<:Any,<:DictEncoded}}}
+_dictchunks(v::DictEncoded) = (v,)
+_dictchunks(v::ChainedVector) = v.arrays
+Base.copy(v::_NothingDictionary{T}) where {T} =
+    _pooledcopy(T, _dictchunks(v.data), nothing, nothing)
+function Base.getindex(v::_NothingDictionary{T}, rows::AbstractVector{<:Integer}) where {T}
+    @boundscheck checkbounds(v, rows)
+    return _pooledcopy(T, _dictchunks(v.data), to_indices(v, (rows,))[1], nothing)
 end
-_rowsof(v::_NothingColumn, rows) = _NothingColumn(_rowsof(v.data, rows))
 # A dictionary column keeps its encoding (its pool's index 0 holds the null).
 Base.axes(v::_NothingColumn) = axes(v.data)
 DataAPI.refarray(v::_NothingColumn) =
@@ -1886,9 +1896,7 @@ function DataAPI.refpool(v::_NothingColumn)
     pool = DataAPI.refpool(v.data)
     return pool === nothing ? nothing : _NothingColumn(pool)
 end
-DataAPI.levels(
-    v::_NothingColumn{<:Any,<:Union{DictEncoded,ChainedVector{<:Any,<:DictEncoded}}},
-) = DataAPI.levels(v.data)
+DataAPI.levels(v::_NothingDictionary) = DataAPI.levels(v.data)
 # The type of `data` is known at run time; see `_uninferred`.
 _nothingcolumn(data::AbstractVector) = _uninferred(_NothingColumn, data)::AbstractVector
 

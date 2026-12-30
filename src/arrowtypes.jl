@@ -82,9 +82,8 @@ end
 const _NULL_KEY = "JULIA:null"
 const _NULL_NOTHING = "nothing"
 
-# Whether nulls of field `f` have a validity buffer to live in, which the
-# label needs: a union or Null column (or a dictionary of them) has none of its
-# own. A run-end column's nulls, and so its label, are its values'.
+# The label needs a validity buffer. A dictionary has one for its indices,
+# but a union or Null pool can hold `nothing` as a category in its own right.
 function _nothinglayout(f::AC.Field)
     t = f.type
     t isa AC.RunEndEncodedType && return _nothinglayout(last(f.children))
@@ -103,22 +102,34 @@ function _nullsarenothing(f::AC.Field)
 end
 
 # Field `f` without the label: its nulls read as `missing`.
-_withmissingnulls(f::AC.Field; nullable=f.nullable) =
-    _relabelnulls(f, Pair{String,String}[], nullable)
+_withmissingnulls(f::AC.Field; nullable=f.nullable) = _relabelnulls(f, false, nullable)
 # Field `f` with the label: its nulls are `nothing`. Nullable even when no value
 # it was built from is null: the label means nothing on another field.
-_withnothingnulls(f::AC.Field) = _relabelnulls(f, [_NULL_KEY => _NULL_NOTHING], true)
+_withnothingnulls(f::AC.Field, retained=nothing) = _relabelnulls(f, true, true, retained)
 
-function _relabelnulls(f::AC.Field, label, nullable::Bool)
+function _relabelnulls(f::AC.Field, label::Bool, nullable::Bool, retained=nothing)
     children = f.children
+    if f.type isa AC.RunEndEncodedType
+        # Only the values carry nulls, independently of the parent field.
+        original = retained === nothing ? nothing : retained.children[2]
+        values = children[2]
+        child = _relabelnulls(values, label, label || values.nullable, original)
+        return AC.Field(
+            f.name,
+            f.type;
+            f.nullable,
+            f.metadata,
+            children=[children[1], child],
+        )
+    end
+    if retained !== nothing && AC.typeequal(f.type, retained.type)
+        # Restore the original order, including the position of JULIA:null.
+        return AC.Field(f.name, f.type, nullable, retained.metadata, children)
+    end
     pairs = Pair{String,String}[]
     f.metadata === nothing ||
         append!(pairs, kv for kv in f.metadata if first(kv) != _NULL_KEY)
-    if f.type isa AC.RunEndEncodedType
-        children = AC.Field[children[1], _relabelnulls(children[2], label, nullable)]
-    else
-        append!(pairs, label)
-    end
+    label && push!(pairs, _NULL_KEY => _NULL_NOTHING)
     return AC.Field(
         f.name,
         f.type;

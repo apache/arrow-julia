@@ -107,8 +107,9 @@ batches. Partitions are read, encoded, and written one at a time, so
 The first partition fixes the schema. With several partitions, or a source whose
 partition count is unknown, every field is declared nullable, since a later partition
 may hold missing values the first did not (pyarrow and Polars write partitioned data the
-same way), so such a table reads back with
-`Union{Missing,T}` columns. Later partitions must have the same columns in the same
+same way). Ordinary nullable columns read back as `Union{Missing,T}`. Columns whose
+nulls represent `nothing` keep that meaning across partitions.
+Later partitions must have the same columns in the same
 order, with values that convert exactly (an `Int32` partition fits an `Int64` column);
 anything else is an error naming the column.
 
@@ -149,8 +150,9 @@ t.region
 
 The indices are the narrowest signed integers that hold the dictionary (`Int8` up to 128
 values) for a known one-partition table, and `Int32` for several or an unknown number of
-partitions and for an `Arrow.Writer`, since later tables may add values. Reading gives a
-[`Arrow.DictEncoded`](@ref) column: `DataAPI.refarray`, `DataAPI.refpool`, and
+partitions and for an `Arrow.Writer`, since later tables may add values. Reading gives an
+[`Arrow.DictEncoded`](@ref) column, wrapped when its nulls represent `nothing`.
+`DataAPI.refarray`, `DataAPI.refpool`, and
 `DataAPI.levels` expose the encoding. `copy` gives a `PooledArray` when Julia equality
 preserves distinct categories, and a `Vector` otherwise.
 
@@ -197,8 +199,10 @@ Arrow.Table(path).name
 ```
 
 The first table fixes the column names, order, and types. Every column is declared
-nullable unless the writer was created with `nullable=false`, so later tables may hold
-missing values. Later tables convert to the first table's types exactly: an `Int32`
+nullable unless the writer was created with `nullable=false`. A column written with
+`nothing` as its null refuses `missing` in later tables. To keep both, declare the column
+as `Union{Missing,Nothing,T}` in the first table.
+Later tables convert to the first table's types exactly: an `Int32`
 column fits an `Int64` one, but a `Float64` column does not. A table that does not conform is
 an error naming the column and both types; the batches written before it stay in the
 output and the writer stays open. A writer closed before it receives a table writes an
@@ -221,7 +225,8 @@ Use `Arrow.Writer` to produce a file incrementally, or use `Arrow.write` to rewr
 or a vector of pairs; `colmetadata` maps column names, as `Symbol`s or strings, to them.
 Values that are not strings are written as they print. Both default to the
 table's DataAPI metadata, so a `DataFrame`'s `metadata` and `colmetadata` are written;
-keys under the reserved `ARROW:` prefix are not. Writing an `Arrow.Table` or
+keys under the reserved `ARROW:` prefix are not. The writer sets the column key
+`JULIA:null` from the column's values and type. Writing an `Arrow.Table` or
 `Arrow.Stream` keeps its schema and column metadata.
 
 ## Memory and threads

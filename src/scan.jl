@@ -735,6 +735,12 @@ Base.getproperty(t::_ScanColumns, name::Symbol) = Tables.getcolumn(t, name)
 function _joinparts(parts::Vector, budget=nothing)
     length(parts) == 1 && return parts[1]
     P = typeof(first(parts))
+    # Join the underlying dictionaries or strings before restoring `nothing`.
+    if P <: _NothingColumn
+        _chargevector!(budget, AbstractVector, length(parts), "nullable column parts")
+        data = AbstractVector[(p::_NothingColumn).data for p in parts]
+        return _nothingcolumn(_joinparts(data, budget))
+    end
     # The pieces' types are known at run time; see `_uninferred`.
     P <: DictEncoded &&
         all(part -> part isa P, parts) &&
@@ -2107,7 +2113,7 @@ function _scantable(
         pool = _retainedpool(f, dictionaries, ctx)
         pools[i] = pool
         if nrows == 0 && !isempty(dictionaries) && _viewable(f)
-            columns[i] = _emptydictcolumn(f.type, _eltypeof(columns[i]), pool, budget)
+            columns[i] = _emptydictcolumn(f.type, columns[i], pool, budget)
         end
     end
     names = Symbol[c.name for c in b.columns]
@@ -2115,7 +2121,12 @@ function _scantable(
     return _table(names, columns, bound, closed, nrows, pools, budget), skipped
 end
 
-function _emptydictcolumn(t::DictionaryType, T::Type, pool::AbstractVector, budget)
+function _emptydictcolumn(t::DictionaryType, col, pool::AbstractVector, budget)
+    if col isa _NothingColumn
+        values = _uninferred(_nothingasmissing, pool)::AbstractVector
+        return _nothingcolumn(_emptydictcolumn(t, col.data, values, budget))
+    end
+    T = _eltypeof(col)
     P = _eltypeof(pool)
     E = Missing <: P ? Union{Missing,T} : T
     P <: E || (pool = _typedvalues(E, pool, budget))

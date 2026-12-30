@@ -94,7 +94,7 @@ same type unless the table says otherwise.
 | `NamedTuple` | Struct | `NamedTuple` |
 | `AbstractDict{K,V}`, `AbstractVector{<:Pair}` | Map | `MapValue{K,V}` |
 | `Union{Missing,T}` | the type of `T`, nullable | `Union{Missing,T}` |
-| `Union{Nothing,T}` | the type of `T`, nullable, labelled | `Union{Nothing,T}` |
+| `Union{Nothing,T}` | the type of `T`, nullable, with `JULIA:null` | `Union{Nothing,T}` |
 | `Union{T1,T2,...}` | dense Union, or one type that every member writes | a `Union` of the members' types as read |
 | `VersionNumber`, `Nothing` | Utf8, Null; labelled | the same type |
 | `Missing` only | Null | `Missing` |
@@ -104,12 +104,13 @@ same type unless the table says otherwise.
 storage type. SentinelArrays' `ChainedVector` and CSV.jl's columns write without being
 collected first.
 
-The label of a `Union{Nothing,T}` column is a metadata key of its own, `JULIA:null` with
-the value `nothing`. Arrow.jl reads the column's nulls as `nothing`; other readers, and
-Arrow.jl before 3.1, see an ordinary nullable column. A column that can hold `nothing`
-and `missing`, or `nothing` beside values that write as a Union, writes a dense Union
-instead, which keeps the two apart. (A column of nothing but those two needs
-`Arrow.DictEncode`.) Map keys, which cannot be null, keep `nothing` in a dense Union too.
+The field metadata of a `Union{Nothing,T}` column has a separate key, `JULIA:null` with
+the value `nothing`, so `T` keeps its own extension name. Arrow.jl reads the column's
+nulls as `nothing`. Readers that ignore the key see an ordinary nullable column.
+A column that can hold both `nothing` and `missing` keeps them distinct in a dense
+Union. A column of just those two needs `Arrow.DictEncode`. A dense Union also keeps
+`nothing` distinct when `T` writes as a Union or Null, or when `Union{Nothing,T}` is
+the type of a map key, which cannot be null.
 
 A column whose element type is abstract (`Any`, `Real`, a `NamedTuple` with open field
 types) is written as the types its values have: one type writes as that type, and up to
@@ -291,7 +292,7 @@ so some types change on the way back while the values stay equal:
 | Dictionary with Int16-Int64 indices | Dictionary with the narrowest indices |
 | Ordered Dictionary | Dictionary, not ordered: a `PooledArray` has no order ([Dictionary columns](@ref) shows how to keep it) |
 | Run-end encoded | plain values |
-| Sparse or dense Union | dense Union with a Null child |
+| Sparse or dense Union | nullable column for `Union{Nothing,T}` when possible, otherwise dense Union |
 | `arrow.bool8`, `arrow.json` | Bool, Utf8 |
 | Interval(year-month or day-time) | Interval(month-day-nano) |
 

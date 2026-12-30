@@ -1323,8 +1323,8 @@ function _buildcolumns(
             datas = _columndatas(batches, i)
             T = _vieweltype(f, datas, views)
             b = _stringbuild(T, datas, views.budget, rows)
-            if lazy && !labelled
-                cols[p] = _PendingStrings{T}(b, ntasks)
+            if lazy
+                cols[p] = _PendingStrings{labelled ? _nothingtype(T) : T}(b, ntasks)
                 continue
             end
             builds[p] = _allocate!(b)

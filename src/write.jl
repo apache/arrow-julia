@@ -84,7 +84,8 @@ Keywords:
   or pairs; `colmetadata` maps column names, `Symbol`s or strings, to them;
   values that are not strings are written as they print). They default to
   the table's DataAPI metadata (a `DataFrame`'s `metadata` and `colmetadata`,
-  say), without keys under the reserved `ARROW:` prefix. An `Arrow.Table` or
+  say), excluding keys under the reserved `ARROW:` prefix. The writer sets
+  `JULIA:null` from the column's values and type. An `Arrow.Table` or
   `Arrow.Stream` keeps its own schema and field metadata.
 - `ntasks`: how many tasks build a batch's columns and compress its buffers
   (default `Threads.nthreads()`; `ntasks=1`, or `0`, runs on the calling
@@ -110,8 +111,8 @@ field's nullability from its element type; several
 partitions, or an iterator whose length is unknown, take their schema from the first,
 with every field nullable, and
 later partitions conform to it as later tables of an [`Arrow.Writer`](@ref)
-do. So a several-partition source of non-missing values reads back with
-`Union{Missing,T}` element types, as pyarrow and Polars write it. If writing
+do. Ordinary nullable fields read back as `Union{Missing,T}`. Fields whose
+nulls represent `nothing` keep that meaning across partitions. If writing
 fails, a path destination is left as it was; an `IO` sink may hold a partial
 output.
 
@@ -303,12 +304,14 @@ to a temporary file that `close` renames over the old file.
 
 The first table written fixes the schema, with the inference one
 `Arrow.write` of that table would use, except that every field is declared
-nullable (as pyarrow and Polars do), so later missing values conform;
-`nullable=false` keeps the first table's nullability instead. A table from
+nullable (as pyarrow and Polars do). A field written with `nothing` as its
+null accepts only `nothing` for later nulls. To allow both `nothing` and
+`missing`, include both in the first table's element type.
+`nullable=false` keeps the first table's nullability. A table from
 `Arrow.Table` or `Arrow.Stream` keeps its own schema. Every later table must
 have the same column names in the same order and types that fit the schema:
 numbers widen losslessly (`Int32` into an `Int64` column, `Float32` into
-`Float64`), missing values fill nullable fields (nested ones too), and
+`Float64`), nulls must match the field (nested ones too), and
 anything else is refused with an error naming the column and both types. A
 table's partitions publish one at a time: if a later partition is refused,
 the batches of its earlier partitions stay in the output, and the writer
@@ -953,6 +956,21 @@ end
 # from all its values, so every batch writes the same type.
 function _narrowcolumn(name::String, @nospecialize(col::AbstractVector))
     T = eltype(col)
+    # Infer the non-null type before splitting a partition into batches. A
+    # batch on its own may hold only `nothing`, or only one of several types.
+    if _holdsnothing(T) && !isconcretetype(Base.nonnothingtype(T))
+        data = col isa DictEncode ? col.data : col
+        _uninferred(_hasrefpool, data)::Bool && return col
+        narrowed = _uninferred(
+            _narrowabstractcolumn,
+            name,
+            _uninferred(_nothingasmissing, data),
+            _WriterContext(name),
+        )
+        narrowed === nothing && return col
+        values = _nothingcolumn(narrowed)
+        return col isa DictEncode ? _uninferred(DictEncode, values) : values
+    end
     anylists = T === Any || (T <: AbstractVector && eltype(T) === Any)
     # A dictionary column infers its abstract value type from its pool.
     col isa DictEncode && return anylists ? DictEncode(_narrowlists(col.data, name)) : col
@@ -1551,7 +1569,7 @@ function _rowslice(@nospecialize(col::AbstractVector), r::UnitRange{Int})
     return _rowview(col, (firstindex(col) - 1) .+ r)
 end
 _rowview(@nospecialize(col::AbstractVector), r) = view(col, r)
-_rowview(col::_NothingColumn, r) = _NothingColumn(_rowview(col.data, r))
+_rowview(col::_NothingColumn, r) = _nothingcolumn(_rowview(col.data, r))
 _rowview(col::DictEncode, r) = DictEncode(_rowslice(col.data, r .- (firstindex(col) - 1)))
 # A record batch that is exactly one of a chained column's arrays (one batch it
 # was read from, say) is that array.
@@ -1716,7 +1734,8 @@ function _conformcolumn(
 )
     if _nullsarenothing(expected)
         _checknomissing(expected, col)
-        _, data = _conformcolumn(
+        _, data = _uninferred(
+            _conformcolumn,
             name,
             _uninferred(_nothingasmissing, col)::AbstractVector,
             _uninferred(_missinghint, poolhint),
@@ -1727,7 +1746,7 @@ function _conformcolumn(
             pool,
             growth,
             nullhint,
-        )
+        )::Tuple{AC.Field,AC.ArrayData}
         return expected, data
     end
     dictmismatch = nothing
@@ -1825,8 +1844,13 @@ function _conformdictionary(name::Symbol, col, expected::AC.Field, written; grow
         return (expected, _nulldictionary(et, length(col), written)), nothing
     end
     dictcol = col isa DictEncode || _hasrefpool(col) ? col : DictEncode(col)
+    # In a dictionary of Union{Nothing,T}, `nothing` is a category. Build
+    # against those children before re-indexing into the written pool.
+    retained =
+        _nothingunionindex(vf) !== nothing && _arrowtypesextension(expected) === nothing ?
+        expected : nothing
     fresh = try
-        _constructcolumn(name, dictcol; stringview, largelists)
+        _constructcolumn(name, dictcol; retained, stringview, largelists)
     catch err
         err isa ArgumentError || rethrow()
         return nothing, nothing
@@ -2043,11 +2067,6 @@ function _typename(t::AC.ArrowType)
     return String(AC.descriptorname(t))
 end
 
-# A field's metadata other than what its nulls are.
-_usermetadata(f::AC.Field) =
-    f.metadata === nothing ? Pair{String,String}[] :
-    Pair{String,String}[kv for kv in f.metadata if first(kv) != _NULL_KEY]
-
 """
 Why data built for `actual` is not valid under `expected`, or `nothing`. Valid
 data has equal descriptors, child names, and extension types at every level,
@@ -2101,9 +2120,13 @@ function _conformancemismatch(
                "of the schema field are $(nothings ? "nothing" : "missing")"
     _arrowtypesextension(expected) == _arrowtypesextension(actual) ||
         return "$path has a different extension type than the schema field"
-    (top && !exact) ||
-        _usermetadata(expected) == _usermetadata(actual) ||
-        return "$path has different field metadata than the schema"
+    if exact || !top
+        # Only a non-nullable input can omit the schema's null label.
+        f = nothings && !actual.nullable ? _withmissingnulls(expected) : expected
+        something(f.metadata, Pair{String,String}[]) ==
+        something(actual.metadata, Pair{String,String}[]) ||
+            return "$path has different field metadata than the schema"
+    end
     length(expected.children) == length(actual.children) ||
         return "$path has $(length(actual.children)) children where the schema has " *
                "$(length(expected.children))"

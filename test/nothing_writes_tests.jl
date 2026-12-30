@@ -19,6 +19,7 @@
 # read as `nothing`.
 
 using Test, Arrow, DataAPI, Dates, Tables, UUIDs, PooledArrays, Base64, ArrowTypes
+import CategoricalArrays
 
 struct NothingRow
     a::Int
@@ -145,6 +146,20 @@ samerows(a, b) = isequal(map(plainrow, collect(a)), map(plainrow, collect(b)))
     @test islabelled(nothingfield(empty)) && eltype(empty.x) === Union{Nothing,Int}
 end
 
+@testset "abstract types are inferred across batches" begin
+    for encode in (identity, Arrow.DictEncode)
+        for x in (Union{Nothing,Integer}[nothing, 1, 2], Union{Nothing,Integer}[1, nothing])
+            t = nothingtable((; x=encode(x)); batchsize=1)
+            @test islabelled(nothingfield(t))
+            @test eltype(t.x) === Union{Nothing,Int} && isequal(t.x, x)
+        end
+        x = Union{Nothing,Real}[1, 2.5, nothing]
+        t = nothingtable((; x=encode(x)); batchsize=1)
+        @test !islabelled(nothingfield(t))
+        @test isequal(t.x, x) && t.x[1] isa Int && t.x[2] isa Float64
+    end
+end
+
 @testset "columns that keep `nothing` as a value" begin
     both = Union{Nothing,Missing,Int}[1, nothing, missing]
     @testset "$(eltype(x)) $kw" for x in Any[
@@ -166,6 +181,12 @@ end
     t = nothingtable((; x=Arrow.DictEncode(both)))
     @test isequal(t.x, both)
     @test nothingfield(t).type isa NAC.DictionaryType
+    @test nothingfield(t).type.valuetype isa NAC.UnionType
+    @test isequal(nothingtable(t).x, both)
+    @test isequal(
+        nothingtwo(Arrow.DictEncode(both), [nothing, 3]),
+        [1, nothing, missing, nothing, 3],
+    )
 end
 
 @testset "nested values" begin
@@ -223,13 +244,16 @@ end
     empty = Arrow._facadecolumn(f, Any[])
     @test isempty(empty) && Nothing <: eltype(empty)
     # Run-end encoded values, viewed or materialized (as Symbols are).
-    for (T, values) in ((Int, [1, nothing, 3]), (Symbol, [:a, nothing, :b]))
+    for (T, values) in ((Int, [1, nothing, 3]), (Symbol, [:a, nothing, :b])),
+        nullable in (true, false)
+
         runs = Union{Nothing,T}[values[1], values[2], values[2], values[3]]
         ends = NAC.Field("run_ends", NAC.IntType(32, true); nullable=false)
         child, _ = Arrow._constructpart("values", runs)
-        f = NAC.Field("x", NAC.RunEndEncodedType(); nullable=true, children=[ends, child])
+        f = NAC.Field("x", NAC.RunEndEncodedType(); nullable, children=[ends, child])
         @test Arrow._nullsarenothing(f)
         f, d = Arrow._constructpart(f, runs)
+        @test f.nullable == nullable && f.children[2].nullable
         @test Arrow._nullsarenothing(f) && d.children[2].len == 3
         col =
             Arrow._viewable(f) ? Arrow._viewcolumn(f, [d], Arrow._ViewContext()) :
@@ -246,6 +270,13 @@ end
 
 @testset "copies own their values" begin
     long = "a string longer than twelve bytes"
+    for x in ([long, nothing], [collect(codeunits(long)), nothing])
+        t = nothingtable((; x))
+        pending = only(getfield(t, :columns))
+        @test pending isa Arrow._PendingStrings && pending.column === nothing
+        @test only(Tables.schema(t).types) === eltype(t.x)
+        @test isequal(t.x, x) && t.x === t.x
+    end
     for x in (Union{Nothing,String}[long, nothing], PooledArray([long, nothing]))
         bytes = nothingbytes((; x))
         t = Arrow.Table(bytes)
@@ -294,6 +325,13 @@ end
         nothingbytes((; x))
         @test NOTHINGCONVERSIONS[] == 1
     end
+    # A dictionary with `nothing` as a category can route the other type
+    # without first converting a sample value.
+    NOTHINGCONVERSIONS[] = 0
+    a = Union{Missing,Nothing,NothingCounted}[NothingCounted(), missing, nothing]
+    b = Union{Nothing,NothingCounted}[nothing, NothingCounted()]
+    @test isequal(nothingtwo(Arrow.DictEncode(a), b), [1, missing, nothing, nothing, 2])
+    @test NOTHINGCONVERSIONS[] == 2
 end
 
 @testset "dictionaries" begin
@@ -342,6 +380,26 @@ end
     for y in (Arrow.DictEncode, PooledArray)
         x = Union{Nothing,Int,String}[nothing]
         @test isequal(nothingtable((; x=y(x))).x, x)
+    end
+    # Unused categories and dictionary order survive copies and row selection.
+    x = view(PooledArray(["unused", "a", nothing, "b"]), 4:-1:2)
+    for batchsize in (1, 3)
+        bytes = nothingbytes((; x); batchsize)
+        col = Arrow.Table(bytes).x
+        @test !CategoricalArrays.isordered(col)
+        for c in (copy(col), col[[1, 2]], col[[true, true, false]])
+            @test c isa PooledArray
+            @test isequal(c, x[1:length(c)])
+            @test DataAPI.refpool(c) == ["unused", "a", "b", nothing]
+        end
+        kept = Arrow.Table(bytes; limit=2).x
+        @test isequal(kept, ["b", nothing])
+        @test DataAPI.levels(kept) == ["unused", "a", "b"]
+        @test DataAPI.refpool(kept)[0] === nothing
+        empty = Arrow.Table(bytes; limit=0).x
+        @test isempty(empty) && eltype(empty) === eltype(col)
+        @test DataAPI.levels(empty) == DataAPI.levels(col)
+        @test DataAPI.refpool(empty)[0] === nothing
     end
 end
 
@@ -426,6 +484,10 @@ end
     t = nothingtable((; x); colmetadata=Dict(:x => ["unit" => "m"]))
     @test ("unit" => "m") in nothingfield(t).metadata
     @test isequal(t.x, x)
+    f = nothingfield(t)
+    @test nothingfield(nothingtable(t)).metadata == f.metadata
+    reordered = NAC.Field("x", f.type; nullable=true, metadata=reverse(f.metadata))
+    @test !Arrow._fieldcontractequal(f, reordered)
     # What a column's nulls are comes from its values, not from metadata it took
     # along from another column.
     label = Dict(:y => ["JULIA:null" => "nothing"])

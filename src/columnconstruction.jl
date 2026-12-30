@@ -1164,12 +1164,17 @@ function _constructfacadeunion(f::AC.Field, v::AbstractVector, context)
             length(children) > length(Base.uniontypes(S)) ? Union{Missing,S} : S,
         )
     nullchild = _unionnullchild(f)
+    # With just a labelled Nothing and one value child, the builder can
+    # check each value directly. Probing it first would call toarrow twice.
+    nothingchild = context.lowered ? nothing : _nothingunionindex(f)
     routes = IdDict{Type,Int}()
     route = Vector{Int}(undef, n)
     for (i, x) in enumerate(v)
         k = if x === missing
             nullchild === nothing && throw(_nonullerror(f))
             nullchild
+        elseif nothingchild !== nothing
+            x === nothing ? nothingchild : 3 - nothingchild
         else
             get!(routes, typeof(x)) do
                 _unionroute(children, x, members, context)
@@ -1259,16 +1264,18 @@ _unionfits(c::AC.Field, probe::AC.Field; exact::Bool) =
     (exact ? _asretained(c, probe) !== nothing : _samefamily(c, probe)) ||
     c.type isa AC.UnionType && any(cc -> _unionfits(cc, probe; exact), c.children)
 
-# The value child of `f`, when `f` is the union that Arrow.jl 3.0 wrote for the
-# `Union{Nothing,T}` values whose fresh field is `built`, or nothing.
-function _nothingunionchild(f::AC.Field, built::AC.Field)
-    f.type isa AC.UnionType && length(f.children) == 2 && _nullsarenothing(built) ||
-        return nothing
+# Index of the labelled Nothing child in a union with one other value type.
+function _nothingunionindex(f::AC.Field)
+    f.type isa AC.UnionType && length(f.children) == 2 || return nothing
     isnothingchild(c) =
         c.type isa AC.NullType &&
         _fieldmetavalue(c, _EXTENSION_NAME_KEY) == String(ArrowTypes.NOTHING)
-    k = findfirst(!isnothingchild, f.children)
-    return k !== nothing && isnothingchild(f.children[3 - k]) ? f.children[k] : nothing
+    k = findfirst(isnothingchild, f.children)
+    return k !== nothing && _nothinglayout(f.children[3 - k]) ? k : nothing
+end
+function _nothingunionchild(f::AC.Field, built::AC.Field)
+    k = _nullsarenothing(built) ? _nothingunionindex(f) : nothing
+    return k === nothing ? nothing : f.children[3 - k]
 end
 
 # Fields of one layout family, label for label and child for child: the same
@@ -3779,7 +3786,7 @@ Base.@nospecializeinfer function _retainedpartof(
         _checknomissing(f, v)
         values = _uninferred(_nothingasmissing, v)::AbstractVector
         rebuilt, d = _constructpart(_withmissingnulls(f), values; context)
-        return _withnothingnulls(rebuilt), d
+        return _withnothingnulls(rebuilt, f), d
     end
     # Values of an abstract element type (a flattened list's, a struct field's)
     # narrow to the types they hold.
@@ -4455,21 +4462,21 @@ column's categories write as a union.
 function _nothingcolumnparts(name, v, retained, poolhint, metadata; refpools, kwargs...)
     if retained !== nothing
         _checknomissing(retained, v)
-        retained = _withmissingnulls(retained)
     else
         T = Base.nonnothingtype(_eltypeof(v))
         _nullablelayout(String(name), T, _WriterContext(String(name))) || return nothing
     end
-    f, d = _constructcolumnparts(
+    f, d = _uninferred(
+        _constructcolumnparts,
         name,
         _uninferred(_nothingasmissing, v)::AbstractVector;
-        retained,
+        retained=retained === nothing ? nothing : _withmissingnulls(retained),
         poolhint=_uninferred(_missinghint, poolhint),
-        metadata,
         refpools,
         kwargs...,
-    )
-    return _nothinglayout(f) ? (_withnothingnulls(f), d) : nothing
+    )::Tuple{AC.Field,AC.ArrayData}
+    _nothinglayout(f) || return nothing
+    return _withfieldmetadata(_withnothingnulls(f, retained), metadata), d
 end
 
 # A pool hint for the values of `_nothingasmissing`: its exact prefix keeps
@@ -4522,8 +4529,11 @@ function _dictcolumnparts(name, fieldname, part, poolhint, retained, growable, c
     # indices; others index their values into the pool.
     codes = _dictcodes(values, poolhint, retainedprefix)
     if retained !== nothing
+        # A labelled Nothing child and one value child route unambiguously,
+        # including when a fresh column would use null indices instead.
         (retained.type::AC.DictionaryType).valuetype isa AC.UnionType &&
             retainedvaluefield === nothing &&
+            _nothingunionindex(AC.dictvaluefield(retained, retainedtype)) === nothing &&
             throw(
                 ArgumentError(
                     "column $name has a retained UnionType whose child type ids " *

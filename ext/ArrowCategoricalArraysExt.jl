@@ -23,6 +23,7 @@ import CategoricalArrays
 
 Arrow._isordered(x::CategoricalArrays.CategoricalArray) = CategoricalArrays.isordered(x)
 CategoricalArrays.isordered(x::Arrow.DictEncoded) = Arrow._isordered(x)
+CategoricalArrays.isordered(x::Arrow._NothingDictionary) = Arrow._isordered(x.data)
 CategoricalArrays.isordered(x::Arrow.ChainedVector{T,<:Arrow.DictEncoded}) where {T} =
     Arrow._isordered(x)
 
