@@ -19,9 +19,9 @@ name: CI
 on:
   pull_request:
   # A pull request's own run covers its branch. Pushes run CI only on main, so
-  # a push to a fork does not also start a second full run there. To run CI on
-  # a fork before opening a pull request, start this workflow by hand on the
-  # branch.
+  # a push to a pull request's branch, here or on a fork, does not start a
+  # second full run. To run CI on a branch without a pull request, start this
+  # workflow by hand on the branch.
   push:
     branches:
       - main
