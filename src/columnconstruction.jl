@@ -1041,6 +1041,19 @@ _maptypes(::Type{T}) where {T<:AbstractDict} = (keytype(T), valtype(T))
 _maptypes(::Type{T}) where {T<:AbstractVector} =
     eltype(T) isa DataType && eltype(T) <: Pair ? fieldtypes(eltype(T)) : (Any, Any)
 _maptypes(::Type) = (Any, Any)
+# Map rows read from different batches can have different key and value types.
+function _maptypes(::Type{R}, v::AbstractVector) where {R}
+    # Some types, such as `Dict{String}`, do not say both.
+    R <: AbstractDict && !(applicable(keytype, R) && applicable(valtype, R)) ||
+        return _maptypes(R)
+    K = V = Union{}
+    for x in v
+        x === missing && continue
+        K = Base.promote_typejoin(K, keytype(x))
+        V = Base.promote_typejoin(V, valtype(x))
+    end
+    return K === Union{} ? (Any, Any) : (K, V)
+end
 
 "The entries of `v`'s map rows back to back, as `_listoffsets` counted them."
 function _mapentries(name::String, ::Type{P}, v::AbstractVector, offsets) where {P}
@@ -1070,7 +1083,7 @@ function _mappart(spec, v::AbstractVector, context)
     name = _errname(context, _specname(spec))
     _checkrows(spec, v, Union{AbstractVector,AbstractDict}, "Pair vectors or dictionaries")
     R = Base.nonmissingtype(_eltypeof(v))
-    K, V = _maptypes(R)
+    K, V = _maptypes(R, v)
     offsets, validity, nc = _listoffsets(name, v, Int32, _pool(context))
     _checknulls(spec, nc)
     entries = _mapentries(name, Pair{K,V}, v, offsets)
@@ -3900,6 +3913,11 @@ _retaineddecimal(f::AC.Field, v::AbstractVector, ::_WriterContext) = _retainedde
 "One part under a retained field: the identity check, then the type's builder."
 function _constructretainedpart(f::AC.Field, v::AbstractVector, context::_WriterContext)
     t = f.type
+    # Nulls need no pool.
+    t isa AC.DictionaryType &&
+        _holdsnull(f) &&
+        all(ismissing, v) &&
+        return _constructhiddenpart(f, length(v), context)
     t isa AC.DictionaryType && throw(
         ArgumentError(
             "nested retained dictionary field $(f.name) cannot be reconstructed " *
@@ -4443,10 +4461,14 @@ function _constructcolumnparts(
         _WriterContext(fieldname; stringview, largelists, pool=dictintent ? nothing : pool)
     # The physical slots under null rows need not be valid values of a labelled
     # field, so such a column writes the values of its rows, not its storage.
-    if _uninferred(_labelledrows, context, retained, _eltypeof(values))::Bool
-        values isa Union{StructVector,ListVector,MapVector} && (values = collect(values))
-        context.labelledrows = retained !== nothing
-    end
+    context.labelledrows = retained !== nothing && _hasarrowtypesextension(retained)
+    values isa Union{StructVector,ListVector,MapVector} &&
+        (
+            context.labelledrows ||
+            retained === nothing &&
+            _writerneedstype!(context, Base.nonmissingtype(_eltypeof(values)))
+        ) &&
+        (values = collect(values))
     # A ref-pool column written as its values still unwraps them.
     if refpool !== nothing
         values, hint = _uninferred(_refpoolvalues, values, refpool)::Tuple
@@ -4638,11 +4660,6 @@ function _dictcolumnparts(name, values, poolhint, retained, growable, ordered, c
         name,
     )::Tuple{AC.Field,AC.ArrayData}
 end
-
-# Whether a column's values hold a label: its field's, or a fresh column's own.
-_labelledrows(context, retained::AC.Field, ::Type) = _hasarrowtypesextension(retained)
-_labelledrows(context, ::Nothing, T::Type) =
-    _writerneedstype!(context, Base.nonmissingtype(T))
 
 "A non-dictionary column of `_constructcolumnparts`: its field and data."
 function _plaincolumnparts(fieldname, part, retained, context, runs::Bool)

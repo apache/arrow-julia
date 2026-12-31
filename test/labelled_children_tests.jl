@@ -359,6 +359,435 @@ end
     @test isequal([copy(b.x) for b in Arrow.Stream(bytes)], want)
 end
 
+@testset "batches that differ in undeclared nulls" begin
+    # The second batch holds a null that its field does not declare.
+    uf, ud = labelled("u", Symbol, AC.fromjulia("u", ["a", "b"])...)
+    branch, _ = labelled("u", Symbol, uf, ud)
+    none, valid = AC.BufferSlice(), AC._bitmapbuffer([true, false])
+    int, clock = AC.IntType(64, true), AC.TimeType(AC.MICROSECOND, 64)
+    leaf(t, x, null) =
+        AC.ArrayData(t, 2, [null ? valid : none, AC._databuffer(x)]; nullcount=Int(null))
+    offsets = [none, AC._databuffer(Int32[0, 1, 2])]
+    nest(t, ds, buffers) = AC.ArrayData(t, 2, buffers; children=ds, nullcount=0)
+    item(t, name) = AC.Field(name, t; nullable=false)
+    entries(t) = AC.Field(
+        "entries",
+        AC.StructType();
+        nullable=false,
+        children=[item(t, "key"), item(t, "value")],
+    )
+    layouts = (
+        t -> (AC.ListType(false), [item(t, "item")], d -> [d], offsets),
+        t -> (AC.FixedSizeListType(1), [item(t, "item")], d -> [d], [none]),
+        t -> (AC.StructType(), [item(t, "v")], d -> [d], [none]),
+        t -> (
+            AC.MapType(false),
+            [entries(t)],
+            d -> [nest(AC.StructType(), [leaf(t, Int64[1, 2], false), d], [none])],
+            offsets,
+        ),
+    )
+    # A fixed-size list's rows are tuples only while no value is missing.
+    listed(c) = c isa Tuple ? collect(c) : c
+    codes = [none, AC._databuffer(Int8[0, 1])]
+    ids = AC._databuffer(Int8[1, 0])
+    for layout in layouts, t in (int, clock)
+        nt, children, wrap, buffers = layout(t)
+        value(k) = nest(nt, wrap(leaf(t, Int64[k, k + 1], k == 3)), buffers)
+        dt = AC.DictionaryType(AC.IntType(8, true), nt, false)
+        dict(k) = AC.ArrayData(dt, 2, codes; dictionary=value(k), nullcount=0)
+        ut = AC.UnionType(AC.SparseMode, Int8[0, 1])
+        union(k) = AC.ArrayData(ut, 2, [ids]; children=[value(k), ud], nullcount=0)
+        vf = AC.Field("c", nt; nullable=false, children)
+        cases = (
+            (AC.Field("c", dt; nullable=false, children), dict),
+            (AC.Field("c", ut; nullable=false, children=[vf, branch]), union),
+        )
+        plain = nothing
+        for (cf, build) in cases
+            f = AC.Field("x", AC.StructType(); nullable=false, children=[uf, cf])
+            schema = AC.Schema([f])
+            batches = map([1, 3]) do k
+                d = nest(f.type, [ud, build(k)], [none])
+                return AC.RecordBatch(schema, [d], 2)
+            end
+            # A file cannot replace a dictionary; a stream can.
+            bytes = Arrow.writestream(schema, batches)
+            alone = [Arrow.Table(Arrow.writestream(schema, [b])).x for b in batches]
+            x = Arrow.Table(bytes).x
+            @test [r.u for r in x] == [:a, :b, :a, :b]
+            @test isequal([listed(r.c) for r in x], [listed(r.c) for b in alone for r in b])
+            build === dict && (plain = [listed(r.c) for r in x])
+            @test all(isequal(b.x, x) for (b, x) in zip(Arrow.Stream(bytes), alone))
+        end
+        # The run-end encoded values of a pool.
+        rf, rd = AC.fromjulia("run_ends", Int32[1, 2])
+        values = AC.Field("values", nt; nullable=false, children)
+        ret = AC.RunEndEncodedType()
+        dt = AC.DictionaryType(AC.IntType(8, true), ret, false)
+        cf = AC.Field("c", dt; nullable=false, children=[rf, values])
+        f = AC.Field("x", AC.StructType(); nullable=false, children=[uf, cf])
+        schema = AC.Schema([f])
+        batches = map([1, 3]) do k
+            pool = AC.ArrayData(ret, 2, AC.BufferSlice[]; children=[rd, value(k)], nullcount=0)
+            cd = AC.ArrayData(dt, 2, codes; dictionary=pool, nullcount=0)
+            return AC.RecordBatch(schema, [nest(f.type, [ud, cd], [none])], 2)
+        end
+        x = Arrow.Table(Arrow.writestream(schema, batches)).x
+        @test isequal([listed(r.c) for r in x], plain)
+    end
+end
+
+@testset "union branches that differ only in undeclared nulls" begin
+    # `list<int64 or string>` before `list<int64>`, whose second batch holds a null.
+    uf, ud = labelled("u", Symbol, AC.fromjulia("u", ["a", "b"])...)
+    none, int = AC.BufferSlice(), AC.IntType(64, true)
+    offsets = [none, AC._databuffer(Int32[0, 1, 2])]
+    list = AC.ListType(false)
+    nest(t, ds, buffers) = AC.ArrayData(t, 2, buffers; children=ds, nullcount=0)
+    ids(x) = [AC._databuffer(Int8[x...])]
+    ut = AC.UnionType(AC.SparseMode, Int8[0, 1])
+    sf, sd = AC.fromjulia("s", ["y", "z"])
+    ints(x...) = nest(int, AC.ArrayData[], [none, AC._databuffer(Int64[x...])])
+    inner = AC.Field(
+        "item",
+        ut;
+        nullable=true,
+        children=[AC.Field("i", int; nullable=true), sf],
+    )
+    plain = AC.Field("item", int; nullable=false)
+    af = AC.Field("a", list; nullable=false, children=[inner])
+    bf = AC.Field("b", list; nullable=false, children=[plain])
+    cf = AC.Field("c", ut; nullable=false, children=[af, bf])
+    f = AC.Field("x", AC.StructType(); nullable=false, children=[uf, cf])
+    schema = AC.Schema([f])
+    batches = map((false, true)) do null
+        a = nest(list, [nest(ut, [ints(5, 6), sd], ids((0, 1)))], offsets)
+        valid = null ? AC._bitmapbuffer([true, false]) : none
+        bits =
+            AC.ArrayData(int, 2, [valid, AC._databuffer([7, 8])]; nullcount=Int(null))
+        cd = nest(ut, [a, nest(list, [bits], offsets)], ids((0, 1)))
+        return AC.RecordBatch(schema, [nest(f.type, [ud, cd], [none])], 2)
+    end
+    x = Arrow.Table(Arrow.writestream(schema, collect(batches))).x
+    @test isequal([r.c for r in x], [[5], [8], [5], [missing]])
+end
+
+@testset "an empty selection from a pool with undeclared nulls" begin
+    uf, ud = labelled("u", Symbol, AC.fromjulia("u", ["a", "b"])...)
+    none, int = AC.BufferSlice(), AC.IntType(64, true)
+    bits = AC._bitmapbuffer([true, false])
+    vd = AC.ArrayData(int, 2, [bits, AC._databuffer([7, 8])]; nullcount=1)
+    children = [uf, AC.Field("v", int; nullable=false)]
+    t = AC.DictionaryType(AC.IntType(8, true), AC.StructType(), false)
+    pool = AC.ArrayData(AC.StructType(), 2, [none]; children=[ud, vd], nullcount=0)
+    d = AC.ArrayData(t, 2, [none, AC._databuffer(Int8[0, 1])]; dictionary=pool, nullcount=0)
+    schema = AC.Schema([AC.Field("x", t; nullable=false, children)])
+    bytes = Arrow.writestream(schema, [AC.RecordBatch(schema, [d], 2)])
+    @test isequal(Arrow.Table(bytes).x, [(u=:a, v=7), (u=:b, v=missing)])
+    @test isempty(Arrow.Table(bytes; limit=0).x)
+    # Batches with their own pools.
+    f = only(schema.fields)
+    batches = map([[7, 8], [9, 10]]) do v
+        vd = AC.ArrayData(int, 2, [bits, AC._databuffer(v)]; nullcount=1)
+        pool = AC.ArrayData(AC.StructType(), 2, [none]; children=[ud, vd], nullcount=0)
+        codes = [none, AC._databuffer(Int8[0, 1])]
+        d = AC.ArrayData(t, 2, codes; dictionary=pool, nullcount=0)
+        return AC.RecordBatch(schema, [d], 2)
+    end
+    bytes = Arrow.writestream(schema, batches)
+    @test isempty(Arrow.Table(bytes; limit=0).x)
+    @test isempty(Arrow.Table(bytes; filter=Arrow.isnull(Arrow.col(:x))).x)
+end
+
+@testset "filtered map batches with different value types rewrite" begin
+    # `Symbol => 1x2 tensor` maps; only the second batch has a missing element, and
+    # a tensor's type shows whether it can hold one.
+    kf, kd = labelled("key", Symbol, AC.fromjulia("key", ["a", "b"])...)
+    none, int, st = AC.BufferSlice(), AC.IntType(64, true), AC.StructType()
+    nest(t, n, ds, buffers) = AC.ArrayData(t, n, buffers; children=ds, nullcount=0)
+    metadata = [
+        "ARROW:extension:name" => "arrow.fixed_shape_tensor",
+        "ARROW:extension:metadata" => "{\"shape\":[1,2]}",
+    ]
+    fixed, map_ = AC.FixedSizeListType(2), AC.MapType(false)
+    item = AC.Field("item", int; nullable=true)
+    vf = AC.Field("value", fixed; nullable=false, metadata, children=[item])
+    entries = AC.Field("entries", st; nullable=false, children=[kf, vf])
+    dt = AC.DictionaryType(AC.IntType(8, true), map_, false)
+    idf = AC.Field("i", int; nullable=false)
+    for t in (map_, dt)
+        schema = AC.Schema([AC.Field("x", t; nullable=false, children=[entries]), idf])
+        batches = map((false, true)) do null
+            valid = null ? AC._bitmapbuffer([true, true, true, false]) : none
+            buffers = [valid, AC._databuffer([1, 2, 3, 4])]
+            items = AC.ArrayData(int, 4, buffers; nullcount=Int(null))
+            pairs = nest(st, 2, [kd, nest(fixed, 2, [items], [none])], [none])
+            d = nest(map_, 2, [pairs], [none, AC._databuffer(Int32[0, 1, 2])])
+            if t === dt
+                codes = [none, AC._databuffer(Int8[0, 1])]
+                d = AC.ArrayData(dt, 2, codes; dictionary=d, nullcount=0)
+            end
+            ids = nest(int, 2, AC.ArrayData[], [none, AC._databuffer([1, 2] .+ 2null)])
+            return AC.RecordBatch(schema, [d, ids], 2)
+        end
+        bytes = Arrow.writestream(schema, collect(batches))
+        x = Arrow.Table(bytes).x
+        id = Arrow.col(:i)
+        for (filter, rows) in (
+            !Arrow.isnull(Arrow.col(:x)) => 1:4,
+            Arrow.colcmp(==, id, 1) => 1:1,
+            Arrow.colcmp(==, id, 4) => 4:4,
+        )
+            selected = Arrow.Table(bytes; filter)
+            @test isequal(selected.x, x[rows])
+            again = Arrow.tobuffer(selected)
+            @test isequal(Arrow.Table(again).x, x[rows])
+            io = IOBuffer()
+            write(io, bytes)
+            Arrow.append(io, selected)
+            @test isequal(Arrow.Table(take!(io)).x, vcat(x, x[rows]))
+        end
+    end
+end
+
+@testset "nulls below missing rows do not change a rewrite's union branch" begin
+    # `list<int64 not null>` beside `large_list<int64>`; the missing first list
+    # covers a null.
+    uf, ud = labelled("u", Symbol, AC.fromjulia("u", ["a", "b", "c"])...)
+    none, int = AC.BufferSlice(), AC.IntType(64, true)
+    small, large = AC.ListType(false), AC.ListType(true)
+    items = [AC._bitmapbuffer([false, true]), AC._databuffer([0, 1])]
+    nulls = AC.ArrayData(int, 2, items; nullcount=1)
+    buffers = [AC._bitmapbuffer([false, true]), AC._databuffer(Int32[0, 1, 2])]
+    a = AC.ArrayData(small, 2, buffers; children=[nulls], nullcount=1)
+    item(nullable) = [AC.Field("item", int; nullable)]
+    af = AC.Field("a", small; nullable=true, children=item(false))
+    empty = AC.ArrayData(int, 0, [none, AC._databuffer(Int64[])]; nullcount=0)
+    buffers = [none, AC._databuffer(Int64[0])]
+    b = AC.ArrayData(large, 0, buffers; children=[empty], nullcount=0)
+    bf = AC.Field("b", large; nullable=true, children=item(true))
+    cf, cd = AC.fromjulia("i", [8])
+    for (fields, datas) in (([af, bf, cf], [a, b, cd]), ([af, cf], [a, cd]))
+        k = length(fields)
+        ut = AC.UnionType(AC.DenseMode, Int8.(0:(k - 1)))
+        codes = Int8[0, 0, k - 1]
+        buffers = [AC._databuffer(codes), AC._databuffer(Int32[0, 1, 0])]
+        d = AC.ArrayData(ut, 3, buffers; children=datas, nullcount=0)
+        children = [uf, AC.Field("v", ut; nullable=true, children=fields)]
+        schema = AC.Schema([AC.Field("x", AC.StructType(); nullable=false, children)])
+        d = AC.ArrayData(AC.StructType(), 3, [none]; children=[ud, d], nullcount=0)
+        bytes = Arrow.writestream(schema, [AC.RecordBatch(schema, [d], 3)])
+        x = Arrow.Table(bytes).x
+        @test isequal([r.v for r in x], [missing, [1], 8])
+        again = Arrow.readstream(take!(Arrow.tobuffer(Arrow.Table(bytes))))
+        v = only(only(again.batches).columns).children[2]
+        ids = AC.rolebuffer(v, AC.TYPE_IDS)
+        @test Arrow._wrapbuffer(Int8, ids, v.offset, 3)[2:3] == codes[2:3]
+    end
+end
+
+@testset "byte lists beside binary keep their union branch: $kind" for kind in
+                                                                       (:list, :fixed)
+    uf, ud = labelled("u", Symbol, AC.fromjulia("u", ["a", "b"])...)
+    none, byte = AC.BufferSlice(), AC.IntType(8, false)
+    offsets = AC._databuffer(Int32[0, 2])
+    bytes = AC.ArrayData(byte, 2, [none, AC._databuffer([0x0b, 0x16])]; nullcount=0)
+    two = AC._databuffer([0x01, 0x02])
+    fixed = kind === :fixed
+    list = fixed ? AC.FixedSizeListType(2) : AC.ListType(false)
+    buffers = fixed ? [none] : [none, offsets]
+    a = AC.ArrayData(list, 1, buffers; children=[bytes], nullcount=0)
+    items = [AC.Field("item", byte; nullable=false)]
+    af = AC.Field("a", list; nullable=false, children=items)
+    binary = fixed ? AC.FixedSizeBinaryType(2) : AC.BinaryType(false)
+    b = AC.ArrayData(binary, 1, fixed ? [none, two] : [none, offsets, two]; nullcount=0)
+    bf = AC.Field("b", binary; nullable=false)
+    for (f2, d2, v2) in ((bf, b, [0x01, 0x02]), (AC.fromjulia("i", [8])..., 8))
+        ut = AC.UnionType(AC.DenseMode, Int8[0, 1])
+        buffers = [AC._databuffer(Int8[0, 1]), AC._databuffer(Int32[0, 0])]
+        d = AC.ArrayData(ut, 2, buffers; children=[a, d2], nullcount=0)
+        children = [uf, AC.Field("v", ut; nullable=true, children=[af, f2])]
+        schema = AC.Schema([AC.Field("x", AC.StructType(); nullable=false, children)])
+        d = AC.ArrayData(AC.StructType(), 2, [none]; children=[ud, d], nullcount=0)
+        source = Arrow.writestream(schema, [AC.RecordBatch(schema, [d], 2)])
+        value(x) = x isa Tuple ? collect(x) : x
+        for table in (Arrow.Table(source), copy(Arrow.Table(source)))
+            again = take!(Arrow.tobuffer(table))
+            @test [value(r.v) for r in Arrow.Table(again).x] == [[0x0b, 0x16], v2]
+            v = only(only(Arrow.readstream(again).batches).columns).children[2]
+            ids = AC.rolebuffer(v, AC.TYPE_IDS)
+            @test Arrow._wrapbuffer(Int8, ids, v.offset, 2) == [0, 1]
+        end
+    end
+end
+
+@testset "binary beside byte lists keeps its union branch in a list view" begin
+    # A list view of nested values reads its binary values as plain byte vectors.
+    uf, ud = labelled("u", Symbol, AC.fromjulia("u", ["a"])...)
+    none, byte, list = AC.BufferSlice(), AC.IntType(8, false), AC.ListType(false)
+    offsets, two = AC._databuffer(Int32[0, 2]), AC._databuffer([0x01, 0x02])
+    binary = AC.BinaryType(false)
+    b = AC.ArrayData(binary, 1, [none, offsets, two]; nullcount=0)
+    bytes = AC.ArrayData(byte, 2, [none, two]; nullcount=0)
+    a = AC.ArrayData(list, 1, [none, offsets]; children=[bytes], nullcount=0)
+    items = [AC.Field("item", byte; nullable=false)]
+    af = AC.Field("a", list; nullable=false, children=items)
+    ut = AC.UnionType(AC.DenseMode, Int8[0, 1, 2])
+    buffers = [AC._databuffer(Int8[0, 1, 2]), AC._databuffer(Int32[0, 0, 0])]
+    d = AC.ArrayData(ut, 3, buffers; children=[b, a, ud], nullcount=0)
+    children = [AC.Field("b", binary; nullable=false), af, uf]
+    item = AC.Field("item", ut; nullable=true, children)
+    t = AC.ListViewType(false)
+    buffers = [none, AC._databuffer(Int32[0]), AC._databuffer(Int32[3])]
+    d = AC.ArrayData(t, 1, buffers; children=[d], nullcount=0)
+    schema = AC.Schema([AC.Field("x", t; nullable=false, children=[item])])
+    source = Arrow.writestream(schema, [AC.RecordBatch(schema, [d], 1)])
+    for table in (Arrow.Table(source), copy(Arrow.Table(source)))
+        again = Arrow.readstream(take!(Arrow.tobuffer(table)))
+        v = only(only(only(again.batches).columns).children)
+        ids = AC.rolebuffer(v, AC.TYPE_IDS)
+        @test Arrow._wrapbuffer(Int8, ids, v.offset, 3)[[1, 3]] == [0, 2]
+    end
+end
+
+@testset "nullable byte lists keep their union branch" begin
+    x = Union{Vector{Union{Missing,UInt8}},Symbol}[Union{Missing,UInt8}[], :cat]
+    t = Arrow.Table(Arrow.tobuffer((; x)))
+    @test Arrow.Table(Arrow.tobuffer(t)).x == x
+    @test Arrow.Table(Arrow.tobuffer(copy(t))).x == x
+end
+
+@testset "tensors of dictionary values with a null level" begin
+    uf, ud = labelled("u", Symbol, AC.fromjulia("u", ["a", "b"])...)
+    none, int, st = AC.BufferSlice(), AC.IntType(64, true), AC.StructType()
+    bits(x...) = AC._bitmapbuffer(Bool[x...])
+    pool = AC.ArrayData(int, 2, [bits(1, 0), AC._databuffer([3, 0])]; nullcount=1)
+    dt = AC.DictionaryType(AC.IntType(8, true), int, false)
+    codes = [bits(1, 1, 0, 0), AC._databuffer(Int8[0, 1, 0, 0])]
+    items = AC.ArrayData(dt, 4, codes; dictionary=pool, nullcount=2)
+    t = AC.FixedSizeListType(2)
+    d = AC.ArrayData(t, 2, [bits(1, 0)]; children=[items], nullcount=1)
+    metadata = [
+        "ARROW:extension:name" => "arrow.fixed_shape_tensor",
+        "ARROW:extension:metadata" => "{\"shape\":[1,2]}",
+    ]
+    item = AC.Field("item", dt; nullable=true)
+    children = [uf, AC.Field("v", t; nullable=true, metadata, children=[item])]
+    schema = AC.Schema([AC.Field("x", st; nullable=false, children)])
+    d = AC.ArrayData(st, 2, [none]; children=[ud, d], nullcount=0)
+    bytes = Arrow.writestream(schema, [AC.RecordBatch(schema, [d], 2)])
+    @test isequal([r.v for r in Arrow.Table(bytes).x], [[3 missing], missing])
+end
+
+@testset "tensors of times outside the selection" begin
+    x = [missing, [Time(1) Time(2)]]
+    bytes = take!(Arrow.tobuffer((; x, i=[1, 2])))
+    @test only(Arrow.Table(bytes; limit=1).x) === missing
+    @test only(Arrow.Table(bytes; limit=1, offset=1).x) == x[2]
+end
+
+@testset "a nested dictionary whose values are all missing rewrites" begin
+    uf, ud = labelled("u", Symbol, AC.fromjulia("u", ["a", "b"])...)
+    none, st = AC.BufferSlice(), AC.StructType()
+    pf, pd = AC.fromjulia("p", ["y", "z"])
+    pool = AC.ArrayData(st, 2, [none]; children=[pd], nullcount=0)
+    t = AC.DictionaryType(AC.IntType(8, true), st, false)
+    codes = [AC._bitmapbuffer([false, false]), AC._databuffer(Int8[0, 0])]
+    d = AC.ArrayData(t, 2, codes; dictionary=pool, nullcount=2)
+    children = [uf, AC.Field("v", t; nullable=true, children=[pf])]
+    schema = AC.Schema([AC.Field("x", st; nullable=false, children)])
+    d = AC.ArrayData(st, 2, [none]; children=[ud, d], nullcount=0)
+    source = Arrow.writestream(schema, [AC.RecordBatch(schema, [d], 2)])
+    x = Arrow.Table(Arrow.tobuffer(Arrow.Table(source))).x
+    @test isequal(x, [(u=:a, v=missing), (u=:b, v=missing)])
+end
+
+@testset "maps declared as abstract dictionaries" begin
+    A = AbstractDict{String,Int}
+    x = Union{Missing,A}[missing, Dict("a" => 1)]
+    @test isempty(Arrow.Table(Arrow.tobuffer((x=A[],))).x)
+    @test isequal(Arrow.Table(Arrow.tobuffer((; x); batchsize=1)).x, x)
+    P = Base.Pairs{Int,Int}
+    @test isempty(Arrow.Table(Arrow.tobuffer((x=P[],))).x)
+    @test only(Arrow.Table(Arrow.tobuffer((x=Union{Missing,P}[missing],))).x) === missing
+end
+
+@testset "undeclared nulls below missing rows: $kind" for kind in
+                                                          (:utf8, :large, :view, :dict)
+    # The missing first row of batch one covers a null; both batches share a pool.
+    uf, ud = labelled("u", Symbol, AC.fromjulia("u", ["a", "b"])...)
+    none, bits = AC.BufferSlice(), AC._bitmapbuffer([false, true])
+    text, st = AC._databuffer(Vector{UInt8}("firstsecond")), AC.StructType()
+    pool = last(AC.fromjulia("v", ["first", "second"]))
+    t =
+        kind === :dict ? AC.DictionaryType(AC.IntType(8, true), AC.Utf8Type(false), false) :
+        kind === :view ? AC.ViewType(true) : AC.Utf8Type(kind === :large)
+    function value(null)
+        nullcount = Int(null)
+        valid = null ? bits : none
+        if kind === :dict
+            codes = AC._databuffer(null ? Int8[0, 0] : Int8[0, 1])
+            return AC.ArrayData(t, 2, [valid, codes]; dictionary=pool, nullcount)
+        elseif kind === :view
+            word(s) = foldr((b, x) -> x << 8 | b, Vector{UInt8}(s); init=UInt128(0))
+            views = [UInt128(5) | word("first") << 32, UInt128(6) | word("second") << 32]
+            return AC.ArrayData(t, 2, [valid, AC._databuffer(views)]; nullcount)
+        end
+        O = kind === :large ? Int64 : Int32
+        return AC.ArrayData(t, 2, [valid, AC._databuffer(O[0, 5, 11]), text]; nullcount)
+    end
+    children = [uf, AC.Field("v", t; nullable=false)]
+    schema = AC.Schema([AC.Field("x", st; nullable=true, children)])
+    batches = map((true, false)) do null
+        d = AC.ArrayData(
+            st,
+            2,
+            [null ? bits : none];
+            children=[ud, value(null)],
+            nullcount=Int(null),
+        )
+        return AC.RecordBatch(schema, [d], 2)
+    end
+    bytes = Arrow.writestream(schema, collect(batches))
+    second = kind === :dict ? "first" : "second"
+    rows = [missing, (u=:b, v=second), (u=:a, v="first"), (u=:b, v="second")]
+    for stringtype in (Arrow.DataStrings.DataString, String)
+        @test isequal(Arrow.Table(bytes; stringtype).x, rows)
+        filter = !Arrow.isnull(Arrow.col(:x))
+        @test isequal(Arrow.Table(bytes; stringtype, filter).x, rows[2:4])
+        @test isequal(Arrow.Table(bytes; stringtype, filter, limit=3).x, rows[2:4])
+    end
+end
+
+@testset "empty labelled strings through the C interface" begin
+    for x in ([Symbol("")], [(1, Symbol(""))], [(k=Symbol(""),), missing])
+        ptrs = Arrow.to_c_data((; x))
+        try
+            @test isequal(Arrow.Table(ptrs...).x, x)
+        finally
+            Arrow.free_c_data!(ptrs...)
+        end
+    end
+end
+
+@testset "batches read by several tasks share a dictionary" begin
+    levels = [string("level", i) for i = 1:500]
+    parts = [(x=Arrow.DictEncode(levels), k=isodd.(1:500)) for _ = 1:4]
+    bytes = take!(Arrow.write(IOBuffer(), Tables.partitioner(parts)))
+    for _ = 1:20
+        x = Arrow.Table(bytes; filter=Arrow.colcmp(==, Arrow.col(:k), true), ntasks=4).x
+        @test DataAPI.refpool(x) !== nothing
+    end
+end
+
+@testset "rows declared as plain named tuples" begin
+    rows = NamedTuple[(a=1,)]
+    for x in ([rows], Arrow.DictEncode(rows))
+        @test only(Iterators.flatten((roundtrip(x),))) in ([(a=1,)], (a=1,))
+    end
+end
+
 @testset "maps with repeated keys compare all their entries" begin
     maps = [[:a => 1, :a => 2], [:a => 2, :a => 2], [:a => 1, :b => 2], [:b => 2, :a => 1]]
     for x in (maps, Arrow.DictEncode(maps))

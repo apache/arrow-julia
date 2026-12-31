@@ -1982,8 +1982,10 @@ function _runscan(
             d = cols[i]::ArrayData
             parts[c, k] =
                 raw[c] ? _rowsof(_rawbatchcolumn(fields[i], d, ctx.views.budget), rows) :
+                # Batches of a labelled column take one type (`_keptlabels!`).
+                _hasarrowtypesextension(fields[i]) &&
+                (built === nothing || _viewable(fields[i])) ? d :
                 built !== nothing ? _rowsof(built[i], rows) :
-                _hasarrowtypesextension(fields[i]) ? d :
                 _keptcolumn(fields[i], d, rows, ctx)
         end
         return nothing
@@ -2143,10 +2145,11 @@ function _keptlabels!(parts, kept, columns, dec, records, ctx)
         isempty(datas) && continue
         typed = _viewable(f) || _labelled(f, views)
         T = typed ? _vieweltype(f, datas, views) : Any
+        colviews = typed ? _withuniontypes(views, f, datas) : views
         for k in eachindex(kept)
             d = parts[c, k]
             d isa AC.ArrayData || continue
-            col = typed ? _viewcolumn(f, [d], views, T) : _scanbatchcolumn(f, d, ctx)
+            col = typed ? _viewcolumn(f, [d], colviews, T) : _scanbatchcolumn(f, d, ctx)
             _chargeexact!(
                 views.budget,
                 _eltypeof(col),
@@ -2215,7 +2218,7 @@ function _scantable(
         pool = _retainedpool(f, dictionaries, ctx)
         pools[i] = pool
         if nrows == 0 && !isempty(dictionaries) && _viewable(f)
-            columns[i] = _emptydictcolumn(f.type, _eltypeof(columns[i]), pool, budget)
+            columns[i] = _emptydictcolumn(f, _eltypeof(columns[i]), pool, budget)
         end
     end
     names = Symbol[c.name for c in b.columns]
@@ -2223,10 +2226,18 @@ function _scantable(
     return _table(names, columns, bound, closed, nrows, pools, budget), skipped
 end
 
-function _emptydictcolumn(t::DictionaryType, T::Type, pool::AbstractVector, budget)
+function _emptydictcolumn(f::AC.Field, T::Type, pool::AbstractVector, budget)
     P = _eltypeof(pool)
     E = Missing <: P ? Union{Missing,T} : T
-    P <: E || (pool = _typedvalues(E, pool, budget))
+    if !(P <: E)
+        if _hasarrowtypesextension(f)
+            # A pool's rows can hold nulls that the schema does not declare.
+            E = Missing <: E ? Union{Missing,P} : P
+        else
+            pool = _typedvalues(E, pool, budget)
+        end
+    end
+    t = f.type::DictionaryType
     R = AC.juliatype(t.indextype)
     indices = R[]
     return DictEncoded{E,R,typeof(pool),typeof(indices)}(indices, pool, t.ordered)
@@ -2262,6 +2273,7 @@ function _retainedpool(f::AC.Field, dictionaries, ctx::_ScanContext)
         vf = _poolfield(f, f.type)
         _planpools!(views, vf, dictionaries)
         T = _vieweltype(vf, dictionaries, views)
+        views = _withuniontypes(views, vf, dictionaries)
         _chargevector!(
             views.budget,
             AbstractVector,
