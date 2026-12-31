@@ -2207,7 +2207,7 @@ function _scantable(
                 (columns[i] = _uninferred(_applyoverride, bc.type, col, budget))
         end
         _hasarrowtypesextension(f) &&
-            (columns[i] = _uninferred(_rowcolumn, columns[i], budget))
+            (columns[i] = _uninferred(_rowcolumn, columns[i], _keepspool(f), budget))
     end
     # A dictionary column keeps its category pool, as a full read does, so a
     # rewrite preserves category order (required when ordered).
@@ -2219,10 +2219,7 @@ function _scantable(
         dictionaries = _dictionariesof(dec, records, bc.index)
         pool = _retainedpool(f, dictionaries, ctx)
         pools[i] = pool
-        if nrows == 0 &&
-           !isempty(dictionaries) &&
-           _viewable(f) &&
-           !_hasarrowtypesextension(f)
+        if nrows == 0 && !isempty(dictionaries) && _viewable(f) && _keepspool(f)
             columns[i] = _emptydictcolumn(f.type, _eltypeof(columns[i]), pool, budget)
         end
     end

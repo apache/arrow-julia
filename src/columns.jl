@@ -1585,6 +1585,22 @@ function _viewable(f::AC.Field)
     return _viewablelayout(f)
 end
 
+# Whether a dictionary column of `f` keeps its category pool. Values that a label
+# can convert do not: a type's `isequal` can take different stored values for one
+# category.
+_keepspool(f::AC.Field) =
+    _tensorshape(f) !== nothing ||
+    (_arrowtypesextension(f) === nothing ? _onlytensorlabels(f) : _storagelabel(f))
+_onlytensorlabels(f::AC.Field) =
+    _tensorshape(f) !== nothing ||
+    _arrowtypesextension(f) === nothing &&
+    all(_onlytensorlabels, f.children) &&
+    (
+        !(f.type isa AC.DictionaryType) ||
+        f.type.values === nothing ||
+        _onlytensorlabels(AC.dictvaluefield(f, f.type))
+    )
+
 # Whether `f` carries an extension label that reads as its storage: a quiet
 # canonical label (`arrow.json`, `arrow.opaque`), or a label the facade does
 # not own and no ArrowTypes.jl `JuliaType` method names, which warns once
@@ -2336,16 +2352,19 @@ Base.size(v::RowVector) = size(v.rows)
 Base.@propagate_inbounds Base.getindex(v::RowVector, i::Int) = v.rows[i]
 
 _rowcolumn(col) = col
-# A dictionary of converted values has no category pool to share: a type's
-# `isequal` can take different stored values for one category.
-_rowcolumn(col::DictEncoded{T}, budget) where {T} = _rowcolumn(_plainrows(col, budget))
-_rowcolumn(col::ChainedVector{T,<:DictEncoded}, budget) where {T} =
-    _rowcolumn(ChainedVector([_plainrows(v, budget) for v in col.arrays]))
-_rowcolumn(col, budget) = _rowcolumn(col)
-function _plainrows(col::DictEncoded{T}, budget) where {T}
+_rowcolumn(col, keepspool::Bool, budget) =
+    _rowcolumn(keepspool ? col : _withoutpool(col, budget))
+
+_withoutpool(col, budget) = col
+_withoutpool(col::ChainedVector{T,<:DictEncoded}, budget) where {T} =
+    ChainedVector([_withoutpool(v, budget) for v in col.arrays])
+function _withoutpool(col::DictEncoded{T}, budget) where {T}
     _chargevector!(budget, T, length(col), "dictionary rows")
-    return T[v for v in col]
+    return T[_detached(v) for v in col]
 end
+_detached(x) = x
+_detached(x::Union{DataStrings.DataString,DataStrings.DataBytes}) = _ownedpoolvalue(x)
+
 _rowcolumn(col::Vector{T}) where {T} = _needsowned(col) ? RowVector{T}(col) : col
 _rowcolumn(col::ChainedVector{T,Vector{T}}) where {T} =
     _needsowned(col) ? ChainedVector(RowVector{T}[RowVector{T}(v) for v in col.arrays]) :

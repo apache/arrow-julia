@@ -271,7 +271,7 @@ cat = categorical(column; levels=DataAPI.levels(column), ordered=isordered(colum
 (levels(cat), cat[1] < cat[2])
 ```
 
-A dictionary of `Symbol`s, or of other values with an ArrowTypes.jl label, reads as a
+A dictionary of `Symbol`s, or of other values that ArrowTypes.jl converts, reads as a
 `Vector` of the values without its encoding. Rows with one dictionary entry, or in one run
 of a run-end encoded column, share one value: changing a mutable value changes it in all of
 them.

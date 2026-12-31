@@ -873,6 +873,24 @@ ArrowTypes.JuliaType(::Val{:ByteCodeLabelledChildren}) = ByteCode
     end
 end
 
+@testset "a label without a Julia type keeps the dictionary" begin
+    opaque = """{"type_name":"code","vendor_name":"source"}"""
+    metadata = ["ARROW:extension:name" => "arrow.opaque"]
+    push!(metadata, "ARROW:extension:metadata" => opaque)
+    encode(x) = take!(Arrow.tobuffer((; x); colmetadata=(; x=metadata)))
+    values = ["a"^32, "a"^32, "b"^32]
+    for x in (values, Vector{UInt8}.(values))
+        bytes = encode(Arrow.DictEncode(x))
+        t = Arrow.Table(bytes)
+        @test t.x isa Arrow.DictEncoded
+        @test Arrow.Table(bytes; limit=0).x isa Arrow.DictEncoded
+        copies = (copy(t).x, copy(t.x), DataFrames.DataFrame(t).x)
+        copyto!(bytes, encode(Arrow.DictEncode(reverse(x))))
+        @test t.x == reverse(x)
+        @test all(==(x), copies)
+    end
+end
+
 @testset "copied maps with sorted keys rewrite" begin
     none, t = AC.BufferSlice(), AC.MapType(true)
     names = ["k$i" for i = 10:40]
