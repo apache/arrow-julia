@@ -2289,8 +2289,20 @@ _ownedvalue(x::ListValue{Any}) = Any[_ownedvalue(v) for v in x]
 # one the view's lookup finds.
 _ownedvalue(x::MapValue{K,V}) where {K,V} =
     Dict{_ownedtype(K),_ownedtype(V)}(_ownedvalue(k) => _ownedvalue(v) for (k, v) in x)
-_ownedvalue(x::Union{NamedTuple,Tuple}) = map(_ownedvalue, x)
-_ownedvalue(x::Pair) = _ownedvalue(first(x)) => _ownedvalue(last(x))
+_ownedvalue(x::Tuple) = map(_ownedvalue, x)
+# Struct and pair types name their field types, so a row keeps the declared
+# ones: a union column holds rows of its branches' types only. An abstract
+# container in a field can change type (see `_copyrows`).
+function _ownedvalue(x::NamedTuple{N,T}) where {N,T}
+    R = _ownedtype(T)
+    fields = map(_ownedvalue, values(x))
+    return fields isa R ? NamedTuple{N,R}(fields) : NamedTuple{N}(fields)
+end
+function _ownedvalue(x::Pair{K,V}) where {K,V}
+    R = _ownedtype(Pair{K,V})
+    k, v = _ownedvalue(first(x)), _ownedvalue(last(x))
+    return k isa fieldtype(R, 1) && v isa fieldtype(R, 2) ? R(k, v) : k => v
+end
 _ownedvalue(x::AbstractVector) = _needsowned(x) ? _copyrows(eltype(x), x) : x
 _ownedvalue(x::AbstractDict) = _hasborrowed(x) ? Dict(_ownedvalue(p) for p in x) : x
 
@@ -2525,7 +2537,7 @@ function _nestedbatch(
         # `NTuple{0,E}` is `Tuple{}`, whose rows read no child values.
         N = fieldcount(R)
         N == 0 && return _tuplerows(T, Val(0), nothing, d, budget)
-        child = _viewcolumn(f.children[1], AC.ArrayData[d.children[1]], ctx, E)
+        child = _childcolumn(f.children[1], d.children[1], ctx, E)
         # A hidden tuple may have no initialized child slots at all.
         if isempty(child) && d.len > 0
             Missing <: T ||
@@ -2713,12 +2725,8 @@ function _unionrows(@nospecialize(T::Type), f::AC.Field, d::AC.ArrayData, ctx::_
     budget = ctx.budget
     cols = Tuple(
         Any[
-            _viewcolumn(
-                c,
-                AC.ArrayData[d.children[k]],
-                ctx,
-                _uniontype(c, d.children[k], ctx),
-            ) for (k, c) in enumerate(f.children)
+            _childcolumn(c, d.children[k], ctx, _uniontype(c, d.children[k], ctx)) for
+            (k, c) in enumerate(f.children)
         ],
     )
     n = Int(d.len)
@@ -3380,7 +3388,7 @@ end
 function _tensorrows(@nospecialize(T::Type), f::AC.Field, d::AC.ArrayData, ctx, shapeperm)
     shape, perm = shapeperm
     R = Base.nonmissingtype(T)
-    child = _viewcolumn(f.children[1], AC.ArrayData[d.children[1]], ctx, eltype(R))
+    child = _childcolumn(f.children[1], d.children[1], ctx, eltype(R))
     live = _livemask(f, d, ctx)
     return _uninferred(_tensorrows, T, R, child, d, ctx.budget, shape, perm, live)
 end

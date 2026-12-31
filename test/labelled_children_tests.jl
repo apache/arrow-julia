@@ -680,6 +680,34 @@ end
     @test isequal([r.v for r in Arrow.Table(bytes).x], [[3 missing], missing])
 end
 
+@testset "copies own the values of union and tuple rows" begin
+    long(c) = c^20
+    pair = (Symbol("s"), (long("a"), long("b")))
+    dict = Arrow.DictEncode([pair, pair])
+    mixed = Union{String,Symbol}[long("a"), :cat]
+    for x in (mixed, [pair, pair], dict, [[mixed[1], :cat], mixed])
+        bytes = take!(Arrow.tobuffer((; x)))
+        expected = x isa Arrow.DictEncode ? [pair, pair] : x
+        owned = copy(Arrow.Table(bytes))
+        read = Arrow.read(bytes, Tables.columntable)
+        fill!(bytes, 0xff)
+        @test owned.x == expected
+        @test read.x == expected
+    end
+end
+
+@testset "copies keep the struct types of union rows" begin
+    A = @NamedTuple{a::Union{Missing,Symbol}}
+    B = @NamedTuple{b::Symbol, c::Union{Missing,Vector{Int64}}}
+    x = Union{A,B}[A((:s,)), B((:t, [1, 2])), A((missing,)), B((:u, missing))]
+    bytes = take!(Arrow.tobuffer((; x)))
+    for c in (copy(Arrow.Table(bytes)), Arrow.read(bytes, Tables.columntable))
+        @test isequal(c.x, x)
+        @test eltype(c.x) == Union{A,B}
+        @test isequal(copy(Arrow.Table(Arrow.tobuffer((; x=c.x)))).x, x)
+    end
+end
+
 @testset "tensors of times outside the selection" begin
     x = [missing, [Time(1) Time(2)]]
     bytes = take!(Arrow.tobuffer((; x, i=[1, 2])))
