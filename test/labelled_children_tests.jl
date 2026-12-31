@@ -32,6 +32,17 @@ import ArrowTypes, DataAPI
 const AC = Arrow.AC
 const Row = @NamedTuple{key::Symbol, id::Int64}
 
+# An array that stores its fields, not its elements.
+struct FieldVector <: AbstractVector{Int}
+    a::Int
+    b::Int
+end
+Base.size(::FieldVector) = (2,)
+Base.getindex(::FieldVector, i::Int) = i
+ArrowTypes.ArrowKind(::Type{FieldVector}) = ArrowTypes.StructKind()
+ArrowTypes.arrowname(::Type{FieldVector}) = :FieldVectorLabelledChildren
+ArrowTypes.JuliaType(::Val{:FieldVectorLabelledChildren}) = FieldVector
+
 # `fromarrow` refuses the zeros that fill slots under null rows.
 struct Positive
     x::Int64
@@ -551,6 +562,31 @@ end
         io = Arrow.tobuffer((; x))
         Arrow.append(io, t)
         @test isequal(Arrow.Table(take!(io)).x, [x; x])
+    end
+end
+
+@testset "arrays that store their fields are not list rows" begin
+    appended(first, later) =
+        (io=Arrow.tobuffer((x=first,)); Arrow.append(io, (x=later,)); io)
+    row = FieldVector(100, 200)
+    M, MS = Union{Missing,FieldVector}, Union{Missing,FieldVector,Symbol}
+    for (L, list) in ((Vector{Int}, [0, 0]), (NTuple{2,Int}, (0, 0)))
+        N = Union{Missing,L}
+        named(T, xs...) = @NamedTuple{m::T}[(m=x,) for x in xs]
+        for (first, later) in (
+            (N[list, missing], M[missing, row]),
+            (named(N, list, missing), named(M, missing, row)),
+            (named(N, list, missing), named(MS, missing, row)),
+            (Tuple{N,Int}[(list, 1), (missing, 2)], Tuple{M,Int}[(missing, 1), (row, 2)]),
+            ([N[list, missing]], [M[missing, row]]),
+        )
+            @test_throws "does not conform to the existing schema" appended(first, later)
+        end
+    end
+    for x in ([row], M[row, missing], [(m=row,)], Tuple{M,Int}[(row, 1), (missing, 2)])
+        y = Arrow.Table(take!(appended(x, x))).x
+        @test isequal(y, [x; x])
+        @test first(y) isa FieldVector || first(first(y)) === row
     end
 end
 

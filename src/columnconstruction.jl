@@ -553,8 +553,38 @@ function _checkrows(spec, v, ::Type{T}, what::String) where {T}
     return nothing
 end
 
+"""
+Check that a retained list or fixed-size list `spec` gets no arrays that store
+their fields (`ArrowTypes.StructKind`): its builder would write their elements
+and drop the fields.
+"""
+function _checklistrows(spec, @nospecialize(v::AbstractVector), context)
+    spec isa AC.Field || return nothing
+    T = Base.nonmissingtype(_eltypeof(v))
+    isconcretetype(T) && !_storesfields(context, T) && return nothing
+    return _uninferred(_checkarrayrows, v, _errname(context, spec.name), context)
+end
+_storesfields(context, T::Type) =
+    T <: AbstractArray && _writerkind!(context, T) isa ArrowTypes.StructKind
+function _checkarrayrows(v, name, context)
+    checked = Missing
+    for x in v
+        T = typeof(x)
+        (x === missing || T === checked) && continue
+        _storesfields(context, T) && throw(
+            ArgumentError(
+                "column $name holds $T values, which store their fields, but the " *
+                "schema has a list; convert the rows to arrays first",
+            ),
+        )
+        checked = T
+    end
+    return nothing
+end
+
 function _listpart(spec, @nospecialize(v::AbstractVector), context)
     name = _errname(context, _specname(spec))
+    _checklistrows(spec, v, context)
     t = spec isa AC.Field ? spec.type : AC.ListType(_largelists(context))
     _checkrows(spec, v, AbstractVector, "vectors")
     offsets, validity, nc = _listoffsets(name, v, t.large ? Int64 : Int32, _pool(context))
@@ -895,6 +925,7 @@ A fixed-size list column of `N` values per row: `NTuple`s or vectors. A
 retained one's rows may be `Array`s of its tensor shape.
 """
 function _fixedlistpart(spec, v::AbstractVector, context, N::Int=0)
+    _checklistrows(spec, v, context)
     shape = spec isa AC.Field ? _tensorshape(spec) : nothing
     if shape !== nothing
         if all(ismissing, v)
