@@ -31,6 +31,20 @@ function Arrow.readrange(s::MeteredSource, offset, len)
     return s.bytes[(offset + 1):(offset + len)]
 end
 
+# A source that hands out the same blocks each time a read repeats, so
+# `@allocated` of a repeated read counts only what Arrow allocates. A count of
+# fresh large blocks includes the unused end of each one, which can be MBs.
+struct RepeatedSource <: Arrow.AbstractArrowSource
+    bytes::Vector{UInt8}
+    blocks::Dict{Tuple{Int64,Int64},Vector{UInt8}}
+    lock::ReentrantLock
+end
+RepeatedSource(bytes) =
+    RepeatedSource(bytes, Dict{Tuple{Int64,Int64},Vector{UInt8}}(), ReentrantLock())
+Arrow.sourcelength(s::RepeatedSource) = length(s.bytes)
+Arrow.readrange(s::RepeatedSource, offset, len) =
+    @lock s.lock get!(() -> s.bytes[(offset + 1):(offset + len)], s.blocks, (offset, len))
+
 # Checking every member of a compact range can dominate the whole scan.
 struct UniteratedRange <: AbstractUnitRange{Int}
     last::Int
@@ -136,18 +150,17 @@ end
     bytes = take!(io)
     path = tempname()
     write(path, bytes)
-    fetched = Ref(0)
+    source = RepeatedSource(bytes)
     mapped() = Arrow.Table(path; select=[:x, :s])
-    ranged() = Arrow.Table(Arrow.SourceFile(MeteredSource(bytes, fetched)); select=[:x, :s])
+    ranged() = Arrow.Table(Arrow.SourceFile(source); select=[:x, :s])
     m, r = mapped(), ranged()
     @test typeof(m.x) == typeof(r.x) && typeof(m.s) == typeof(r.s)
     @test m.x == r.x && m.s == r.s
     # Beyond the bytes the source hands over, a ranged read allocates what a
     # mapped read does, plus a few KiB per batch of range planning.
     mappedbytes = @allocated mapped()
-    fetched[] = 0
     rangedbytes = @allocated ranged()
-    @test rangedbytes - fetched[] <= mappedbytes + 256 * 1024
+    @test rangedbytes <= mappedbytes + 256 * 1024
     rm(path)
 end
 
@@ -172,16 +185,11 @@ end
     @test t.i1 == mapped.i1
     @test Base.summarysize(t.i1) < 1.5 * 8 * 200_000 < length(bytes) / 8
     # Columns that fill most of what was fetched view it in place.
-    fetched = Ref(0)
-    ranged() = Arrow.Table(MeteredSource(bytes, fetched); select=[:s1, :pad])
+    source = RepeatedSource(bytes)
+    ranged() = Arrow.Table(source; select=[:s1, :pad])
     t = ranged()
     @test t.s1 == mapped.s1 && t.pad == mapped.pad
-    # A collection can run unrelated finalizers during one allocation sample.
-    copied = minimum(1:3) do _
-        fetched[] = 0
-        return (@allocated ranged()) - fetched[]
-    end
-    @test copied < length(bytes) / 4
+    @test (@allocated ranged()) < length(bytes) / 4
 end
 
 @testset "a Stream over a source fetches only the columns it reads" begin
