@@ -2321,6 +2321,25 @@ Base.copy(v::ArrowVector{T}) where {T} = _copyrows(T, v)
 Base.copy(c::ChainedVector{T,<:ArrowVector}) where {T} =
     _ownedtype(T) === T ? invoke(copy, Tuple{ChainedVector}, c) : _copyrows(T, c)
 
+# A labelled column's rows that are built once and stored in a `Vector`: the
+# values of a union, or the rows a filter or window keeps. Nested rows among
+# them view their children, so the column copies as other columns do.
+struct RowVector{T} <: ArrowVector{T}
+    rows::Vector{T}
+end
+Base.size(v::RowVector) = size(v.rows)
+Base.@propagate_inbounds Base.getindex(v::RowVector, i::Int) = v.rows[i]
+
+_rowcolumn(col) = col
+_rowcolumn(col::Vector{T}) where {T} = _ownedtype(T) === T ? col : RowVector{T}(col)
+_rowcolumn(col::ChainedVector{T,Vector{T}}) where {T} =
+    _ownedtype(T) === T ? col :
+    ChainedVector(RowVector{T}[RowVector{T}(v) for v in col.arrays])
+# Chunks of several column types.
+_rowcolumn(col::ChainedVector{T,AbstractVector{T}}) where {T} =
+    _ownedtype(T) === T ? col :
+    ChainedVector(ArrowVector{T}[_rowcolumn(v) for v in col.arrays])
+
 # A single-argument concatenation copies the slots without requiring each
 # read-only chunk to copy into its own type or converting nested row views.
 Base.vcat(c::ChainedVector{T,<:ArrowVector}) where {T} =

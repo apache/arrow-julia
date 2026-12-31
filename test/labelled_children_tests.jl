@@ -27,7 +27,7 @@ using Dates
 using PooledArrays
 using Tables
 using UUIDs
-import ArrowTypes, DataAPI
+import ArrowTypes, DataAPI, DataFrames
 
 const AC = Arrow.AC
 const Row = @NamedTuple{key::Symbol, id::Int64}
@@ -705,6 +705,31 @@ end
         @test isequal(c.x, x)
         @test eltype(c.x) == Union{A,B}
         @test isequal(copy(Arrow.Table(Arrow.tobuffer((; x=c.x)))).x, x)
+    end
+end
+
+@testset "copies of a column own its nested rows" begin
+    union = Union{Symbol,Vector{Int64}}[[11, 12], :cat]
+    structs = [(s=:a, v=[11, 12]), (s=:b, v=[13, 14])]
+    for x in (union, structs), batches in (1, 2)
+        io = IOBuffer()
+        Arrow.write(io, Tables.partitioner([(; x, i=1:2) for _ = 1:batches]))
+        bytes = take!(io)
+        expected = repeat(x, batches)
+        full = Arrow.Table(bytes)
+        kept = Arrow.Table(bytes; filter=Arrow.colcmp(>, Arrow.col(:i), 0))
+        some = Arrow.Table(bytes; limit=1)
+        copies = [
+            copy(full.x),
+            DataFrames.DataFrame(full).x,
+            copy(kept.x),
+            DataFrames.DataFrame(kept).x,
+        ]
+        head = copy(some.x)
+        fill!(bytes, 0xff)
+        @test all(==(expected), copies)
+        @test head == expected[1:1]
+        @test eltype(head) == eltype(copies[1])
     end
 end
 

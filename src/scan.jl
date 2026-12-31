@@ -2191,6 +2191,7 @@ function _scantable(
     sizehint!(precols, length(columns))
     for (i, bc) in enumerate(b.columns)
         f = fields[bc.index]
+        _hasarrowtypesextension(f) && (columns[i] = _uninferred(_rowcolumn, columns[i]))
         col = columns[i]
         if _periodoverride(bc, f)
             columns[i] =
