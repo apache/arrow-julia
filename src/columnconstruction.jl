@@ -298,6 +298,7 @@ Base.@nospecializeinfer function _partof(
     narrowabstract::Bool,
 )
     context === nothing && (context = _WriterContext())
+    v isa _TensorColumn && return _uninferred(_tensorpart, name, v, context)
     if _eltypeof(v) === Any
         narrowed = _uninferred(_narrowlists, v, _errname(context, name))
         _eltypeof(narrowed) === Any && throw(
@@ -879,7 +880,14 @@ retained one's rows may be `Array`s of its tensor shape.
 """
 function _fixedlistpart(spec, v::AbstractVector, context, N::Int=0)
     shape = spec isa AC.Field ? _tensorshape(spec) : nothing
-    shape === nothing || (v = _tensorstorage(v, shape, _specname(spec)))
+    if shape !== nothing
+        if all(ismissing, v)
+            _checknulls(spec, length(v))
+            return _constructhiddenpart(spec, length(v), context)
+        end
+        column = _errname(context, _specname(spec))
+        v = _uninferred(_tensorstorage, v, shape, column)::AbstractVector
+    end
     R = Base.nonmissingtype(_eltypeof(v))
     t =
         spec isa AC.Field ? spec.type::AC.FixedSizeListType :
@@ -912,6 +920,121 @@ function _fixedlistpart(spec, v::AbstractVector, context, N::Int=0)
         nullcount=nc,
     )
     return _nestedfield(spec, t, v, AC.Field[cf]), d
+end
+
+"""
+A column of arrays with the one size and element type they have, which all of
+its record batches write: a batch of missing rows only cannot tell them.
+"""
+struct _TensorColumn{T,N,V<:AbstractVector{T}} <: AbstractVector{T}
+    data::V
+    shape::NTuple{N,Int}
+    elements::Type
+    zone::Union{Nothing,AC.TimestampType}
+end
+Base.size(c::_TensorColumn) = size(c.data)
+Base.@propagate_inbounds Base.getindex(c::_TensorColumn, i::Int) =
+    c.data[firstindex(c.data) + i - 1]
+
+# Array mappings take precedence, including those of the concrete rows of
+# an abstract column.
+_plainarray(context, T::Type) =
+    T !== Union{} && T <: AbstractArray && !(T <: AbstractVector) && _unmapped(context, T)
+_unmapped(context, T::Type) =
+    _writerstoragetype!(context, T) === T &&
+    _writerextension!(context, T) === nothing &&
+    _writerkind!(context, T) isa ArrowTypes.ListKind
+
+_typetraits(::Type{<:AbstractArray{E,N}}) where {E,N} =
+    @isdefined(E) && @isdefined(N) ? (E, N) : nothing
+_typetraits(::Type) = nothing
+
+function _tensorcolumn(v::AbstractVector, column, context)
+    T = Base.nonmissingtype(_eltypeof(v))
+    T === Any || (T <: AbstractArray && !(T <: AbstractVector)) || return v
+    types = Base.uniontypes(T)
+    T === Any || all(S -> _plainarray(context, S), types) || return v
+    different =
+        () -> ArgumentError(
+            "column $column holds arrays of different element types or numbers of " *
+            "dimensions; convert them to one array type",
+        )
+    traits = _typetraits(first(types))
+    T isa Union && !allequal(_typetraits(S) for S in types) && throw(different())
+    shape = nothing
+    for (i, x) in enumerate(v)
+        x === missing && continue
+        if !isconcretetype(T)
+            _plainarray(context, typeof(x)) || return v
+            rowtraits = _typetraits(typeof(x))
+            traits === nothing && (traits = rowtraits)
+            traits == rowtraits || throw(different())
+        end
+        shape === nothing && (shape = size(x))
+        size(x) == shape || throw(
+            ArgumentError(
+                "column $column holds arrays of different sizes ($shape, then $(size(x)) " *
+                "at position $i); an Arrow tensor column has one size for all its rows",
+            ),
+        )
+    end
+    traits === nothing && return v
+    E, N = traits
+    # Without an array, the size is zero.
+    shape === nothing && (shape = ntuple(_ -> 0, N))
+    _tensorwidth(shape) === nothing && throw(
+        ArgumentError(
+            "column $column holds arrays of size $shape; an Arrow fixed-size " *
+            "list holds at most $(typemax(Int32)) elements",
+        ),
+    )
+    values = Iterators.flatten(skipmissing(v))
+    # An unobserved union member can still carry an ArrowTypes mapping.
+    if !_arrowtypesconcreteorunion(E) && !(Base.nonmissingtype(E) isa Union)
+        observed = _observedtype(values, column)
+        observed === Union{} || (E = observed)
+    end
+    S = Base.nonmissingtype(E)
+    native =
+        _arrowtypesnativetype(S) &&
+        (isconcretetype(S) || S <: AbstractString) &&
+        all(M -> !_writerneedstype!(context, M), Base.uniontypes(S))
+    if E !== Missing && !native
+        what = S <: Integer ? "$S elements" : "$T values with element type $E"
+        throw(
+            ArgumentError(
+                "column $column holds $what; convert the elements first to a native " *
+                "Arrow type without a label or nesting",
+            ),
+        )
+    end
+    zone = if _zonedwritertype(S)
+        ext = Base.get_extension(@__MODULE__, :ArrowTimeZonesExt)
+        _uninferred(ext.zonedtype, column, values)::AC.TimestampType
+    end
+    return _TensorColumn(v, shape, E, zone)
+end
+
+"""
+A column of arrays of one size, written as `arrow.fixed_shape_tensor`: a
+fixed-size list of each array's elements in row-major order.
+"""
+function _tensorpart(name::String, v::_TensorColumn, context)
+    shape, E = v.shape, v.elements
+    item =
+        v.zone === nothing ? first(_constructnativepart("item", E[]; context)) :
+        AC.Field("item", v.zone; nullable=Missing <: E)
+    f = AC.Field(
+        name,
+        AC.FixedSizeListType(prod(shape; init=1));
+        nullable=Missing <: _eltypeof(v),
+        metadata=[
+            _EXTENSION_NAME_KEY => _TENSOR_EXTENSION,
+            _EXTENSION_METADATA_KEY => "{\"shape\":[$(_uninferred(join, shape, ',')::String)]}",
+        ],
+        children=AC.Field[item],
+    )
+    return _fixedlistpart(f, v, context)
 end
 
 _maptypes(::Type{T}) where {T<:AbstractDict} = (keytype(T), valtype(T))
@@ -1284,7 +1407,7 @@ _singletypefamily(T) =
     T <: Union{Durations.Timestamp,Durations.ZonedTimestamp,DataDecimals.Decimal}
 
 "The Union of the runtime types of column `name`'s values, `Missing` included."
-function _observedtype(v::AbstractVector, name="")
+function _observedtype(v, name="")
     types = Type[]
     seen = Base.IdSet{Type}()
     hasmissing = false
@@ -3642,6 +3765,12 @@ function _runs(::Type{RT}, ::Type, v::RunEndEncoded) where {RT}
     return RT[min(v.runends[r], v.offset + v.len) - v.offset for r = lo:hi], v.values[lo:hi]
 end
 
+# The runs of a tensor column keep the size and element type of all its rows.
+function _runs(::Type{RT}, ::Type{E}, v::_TensorColumn) where {RT,E}
+    runends, values = _runs(RT, E, v.data)
+    return runends, _TensorColumn(values, v.shape, v.elements, v.zone)
+end
+
 "Construct one part under a retained Field: descriptor, nullability, metadata."
 Base.@nospecializeinfer _constructpart(
     f::AC.Field,
@@ -4158,19 +4287,21 @@ end
 _refpool(::Any) = nothing
 _hasrefpool(x) = _refpool(x) !== nothing
 
-# Whether a column holds UUIDs (an abstract one, only UUIDs and missing
-# values), which a pooled column or `dictencode` writes unencoded: pyarrow
-# cannot read a dictionary of arrow.uuid values.
-function _uuidvalues(x::AbstractVector)
+# Whether a column holds values a dictionary cannot (UUIDs or same-size arrays;
+# an abstract column, only such values and missing), which a pooled column or
+# `dictencode` writes unencoded: pyarrow cannot read a dictionary of extension
+# values such as arrow.uuid and arrow.fixed_shape_tensor.
+function _undictable(x::AbstractVector)
     T = Base.nonmissingtype(_eltypeof(x))
     T === UUIDs.UUID && return true
-    isconcretetype(T) && return false
-    # The scan compiles for the column's own type (see `_uninferred`).
-    return _uninferred(_onlyuuids, x)::Bool
+    isconcretetype(T) && !(T <: AbstractArray) && return false
+    context = _WriterContext()
+    isconcretetype(T) && return _plainarray(context, T)
+    all(ismissing, x) &&
+        return T !== Union{} && all(S -> _plainarray(context, S), Base.uniontypes(T))
+    return all(y -> y === missing || y isa UUIDs.UUID || _plainarray(context, typeof(y)), x)
 end
-_uuidvalues(::Any) = false
-_onlyuuids(x) =
-    all(y -> y === missing || y isa UUIDs.UUID, x) && any(y -> y isa UUIDs.UUID, x)
+_undictable(::Any) = false
 
 """
 The non-null categories in pool order and whether to unwrap the rows too.
@@ -4290,7 +4421,7 @@ function _constructcolumnparts(
             !runs &&
             retained === nothing &&
             refpool !== nothing &&
-            !_uuidvalues(v)
+            !_uninferred(_undictable, v)::Bool
         )
     # A dictionary's pool outlives its batch, so it never takes reused buffers.
     context =
@@ -4427,6 +4558,14 @@ function _dictcolumnparts(name, values, poolhint, retained, growable, ordered, c
         candidateindices = codes
     end
     candidatevaluefield, candidatevaluedata = if retained === nothing
+        if _eltypeof(pool) <: AbstractArray && _uninferred(_undictable, pool)::Bool
+            throw(
+                ArgumentError(
+                    "column $name holds arrays in its dictionary values; write the " *
+                    "column without Arrow.DictEncode",
+                ),
+            )
+        end
         f, d = _constructpart(name, pool; context)
         # A dictionary field's extension label is, to pyarrow, the label of the
         # dictionary type itself, which arrow.uuid's storage rules out: pyarrow
@@ -4481,8 +4620,12 @@ end
 
 "A non-dictionary column of `_constructcolumnparts`: its field and data."
 function _plaincolumnparts(fieldname, part, retained, context, runs::Bool)
-    narrowed =
-        retained === nothing ? _narrowabstractcolumn(fieldname, part, context) : nothing
+    narrowed = nothing
+    if retained === nothing && !(part isa _TensorColumn)
+        part = _tensorcolumn(part, fieldname, context)
+        part isa _TensorColumn ||
+            (narrowed = _narrowabstractcolumn(fieldname, part, context))
+    end
     try
         # A successful narrowing pass already saw every value; replanning
         # from part of them can split one declared nullable Tuple child into

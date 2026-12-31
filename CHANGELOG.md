@@ -24,12 +24,19 @@
 ### Added
 
 - `Arrow.RunEndEncode(v)` marks a column to write run-end encoded.
+- Whole columns of same-size non-vector arrays with one native, unlabelled element
+  type write as `arrow.fixed_shape_tensor`, including under `Arrow.RunEndEncode`.
+  Array types with their own ArrowTypes mapping use it at any depth.
 
 ### Fixed
 
 - Run-end encoded `nothing`s and other registered values stored as Arrow Null read as
   themselves instead of `missing`. A run-end encoded union takes its nullability from
   its children.
+- Tensor columns with Null elements read correctly, as do zero-dimensional tensors
+  on Julia 1.10. Tensor tables can be rewritten even when a batch has only missing rows.
+- `dictencode` preserves the metadata of unencoded `UUID` columns read from Arrow,
+  including streams with no record batches.
 
 ## 3.0.0 - Unreleased
 
