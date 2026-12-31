@@ -43,6 +43,23 @@ ArrowTypes.ArrowKind(::Type{FieldVector}) = ArrowTypes.StructKind()
 ArrowTypes.arrowname(::Type{FieldVector}) = :FieldVectorLabelledChildren
 ArrowTypes.JuliaType(::Val{:FieldVectorLabelledChildren}) = FieldVector
 
+# One whose explicit storage is a list.
+struct StoredVector <: AbstractVector{Int}
+    data::Vector{Int}
+end
+Base.size(x::StoredVector) = size(x.data)
+Base.getindex(x::StoredVector, i::Int) = x.data[i]
+ArrowTypes.ArrowKind(::Type{StoredVector}) = ArrowTypes.StructKind()
+ArrowTypes.ArrowType(::Type{StoredVector}) = Vector{Int}
+ArrowTypes.toarrow(x::StoredVector) = x.data
+
+# A label with metadata, and no `JuliaType` to read it.
+struct Money{Currency}
+    amount::Int
+end
+ArrowTypes.arrowname(::Type{<:Money}) = :MoneyLabelledChildren
+ArrowTypes.arrowmetadata(::Type{Money{C}}) where {C} = String(C)
+
 # `fromarrow` refuses the zeros that fill slots under null rows.
 struct Positive
     x::Int64
@@ -565,6 +582,20 @@ end
     end
 end
 
+@testset "struct rows keep the label of the schema" begin
+    usd, eur = Money{:USD}(1), Money{:EUR}(2)
+    for wrap in (x -> [x], x -> [missing, x], x -> [(m=x,)], x -> [[x]], x -> [(x, 1)])
+        io = Arrow.tobuffer((x=wrap(usd),))
+        @test_throws ArgumentError Arrow.append(io, (x=wrap(eur),))
+        io = Arrow.tobuffer((x=wrap(usd),))
+        Arrow.append(io, (x=wrap(usd),))
+        t = Arrow.Table(take!(io))
+        # Its rows read as named tuples, which write back under the same label.
+        @test isequal(Arrow.Table(Arrow.tobuffer(t)).x, t.x)
+        @test length(t.x) == 2 * length(wrap(usd))
+    end
+end
+
 @testset "arrays that store their fields are not list rows" begin
     appended(first, later) =
         (io=Arrow.tobuffer((x=first,)); Arrow.append(io, (x=later,)); io)
@@ -589,6 +620,8 @@ end
     @test_throws "which store their fields" appended([[0, 0]], x[2:2])
     @test Arrow.Table(Arrow.tobuffer((x=AbstractVector{Int}[[0, 0], 1:2],))).x ==
           [[0, 0], [1, 2]]
+    x = AbstractVector{Int}[[0, 0], StoredVector([3, 4])]
+    @test Arrow.Table(take!(appended(x, x))).x == [x; x]
     for x in ([row], M[row, missing], [(m=row,)], Tuple{M,Int}[(row, 1), (missing, 2)])
         y = Arrow.Table(take!(appended(x, x))).x
         @test isequal(y, [x; x])

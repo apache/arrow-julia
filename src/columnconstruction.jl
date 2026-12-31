@@ -563,8 +563,11 @@ function _checklistrows(spec, @nospecialize(v::AbstractVector), context)
     isconcretetype(T) && !_storesfields(context, T) && return nothing
     return _uninferred(_checkarrayrows, v, _errname(context, _specname(spec)), context)
 end
+# (A type with an explicit storage type writes as that.)
 _storesfields(context, T::Type) =
-    T <: AbstractArray && _writerkind!(context, T) isa ArrowTypes.StructKind
+    T <: AbstractArray &&
+    _writerstoragetype!(context, T) === T &&
+    _writerkind!(context, T) isa ArrowTypes.StructKind
 function _checkarrayrows(v, name, context)
     checked = Missing
     for x in v
@@ -829,6 +832,15 @@ function _rowchild(V::Type, v, spec, T::Type, hidden::Int, context)
     return _hiddenchild(f, V{Union{Missing,T}}(v), hidden, context)
 end
 
+# Whether rows of type `R` have the retained struct field `f`'s label. Tuples and
+# named tuples are also the rows of a label with no Julia type loaded.
+function _hasrowlabel(f::AC.Field, R::Type, context)
+    (f === context.unlabelled || R <: Union{NamedTuple,Tuple}) && return true
+    label = _writerextension!(context, R)
+    return _arrowtypesextension(f) ==
+           (label === nothing ? nothing : Tuple(last(kv) for kv in label))
+end
+
 # Only types written by their fields may match a retained struct by name.
 function _isstructrow(R::Type)
     # `Tuple{Union{Missing,Int}}` is not a concrete type, but has its fields.
@@ -851,7 +863,7 @@ function _structpart(spec, v::AbstractVector, context)
     _checknulls(spec, nc)
     # Retained rows are of one struct type with the field's names, or untyped
     # rows (ordered `Pair` vectors).
-    typed = !(spec isa AC.Field) || _isstructrow(R)
+    typed = !(spec isa AC.Field) || _isstructrow(R) && _hasrowlabel(spec, R, context)
     if spec isa AC.Field
         typed ? _checkrownames(spec, R) : _validateretainedstructrows(spec, v)
     end
@@ -2746,6 +2758,8 @@ mutable struct _WriterContext
     # True while the values being rebuilt are already in their storage domain
     # (see `_constructlowered`); false for facade-materialized public rows.
     lowered::Bool
+    # The field `_constructlowered` builds without its label, already checked.
+    unlabelled::Union{Nothing,AC.Field}
     column::String
     # Fresh strings and bytes write as utf8/binary views instead of offsets.
     stringview::Bool
@@ -2770,6 +2784,7 @@ function _WriterContext(
         Type[],
         Base.IdSet{Any}(),
         false,
+        nothing,
         String(column),
         stringview,
         largelists,
@@ -3100,12 +3115,12 @@ Build `f` without its label over `storage`, values in its storage domain
 (`context.lowered`), and give the result `f`'s label and nullability back.
 """
 function _constructlowered(f::AC.Field, storage::AbstractVector, context::_WriterContext)
-    lowered = context.lowered
-    context.lowered = true
+    lowered, unlabelled = context.lowered, context.unlabelled
+    context.lowered, context.unlabelled = true, _withoutownextension(f)
     built, data = try
-        _constructpart(_withoutownextension(f), storage; context)
+        _constructpart(context.unlabelled, storage; context)
     finally
-        context.lowered = lowered
+        context.lowered, context.unlabelled = lowered, unlabelled
     end
     return _retainedfield(f; children=collect(AC.Field, built.children)), data
 end
