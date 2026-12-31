@@ -257,6 +257,46 @@ Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
         end
     end
 
+    @testset "tensors of other writers keep their layout" begin
+        # Tensors that are never written afresh: of one dimension, or of bytes.
+        bin = [UInt8[i, i + 1] for i = 0:11]
+        pairs = [(UInt8(i), UInt8(i + 1)) for i = 0:11]
+        for (shape, items) in
+            (((6,), collect(1:12)), ((6,), bin), ((2, 3), bin), ((2, 3), pairs))
+            cf, cd = Arrow._constructpart("item", items)
+            meta = [
+                "ARROW:extension:name" => "arrow.fixed_shape_tensor",
+                "ARROW:extension:metadata" => "{\"shape\":[$(join(shape, ','))]}",
+            ]
+            f = AC.Field(
+                "x",
+                AC.FixedSizeListType(6);
+                nullable=true,
+                metadata=meta,
+                children=[cf],
+            )
+            sch = AC.Schema([f])
+            data = AC.ArrayData(f.type, 2, [AC.BufferSlice()]; children=[cd])
+            batch = AC.RecordBatch(sch, [data], 2)
+            bytes = Arrow.writestream(sch, [batch, batch])
+            t = Arrow.Table(bytes)
+            @test size(t.x[1]) == shape
+            for source in (t, Arrow.Stream(bytes))
+                out = Arrow.Table(bytesof(source))
+                @test isequal(out.x, t.x)
+                @test Arrow._tensorshape(fieldof(bytesof(source)))[1] == shape
+            end
+            # Rows as read, and as plain Julia arrays.
+            plain = items === bin ? map(a -> map(collect, a), t.x) : map(collect, t.x)
+            for rows in (collect(t.x), plain, Any[plain...], [missing; plain])
+                io = IOBuffer()
+                write(io, bytes)
+                Arrow.append(io, (x=rows,))
+                @test isequal(Arrow.Table(take!(io)).x, [t.x; rows])
+            end
+        end
+    end
+
     @testset "errors name the column" begin
         @test_throws "column x holds BigInt" bytesof((x=[fill(big(2), 1, 2)],))
         # 2^32 elements, and a product that wraps even in Int128.

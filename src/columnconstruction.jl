@@ -945,9 +945,8 @@ Base.@propagate_inbounds Base.getindex(c::_TensorColumn, i::Int) =
 # Array mappings take precedence, including those of the concrete rows of
 # an abstract column.
 _plainarray(context, T::Type) =
-    T !== Union{} &&
-    T <: AbstractArray &&
-    !(T <: AbstractVector) &&
+    T !== Union{} && T <: AbstractArray && !(T <: AbstractVector) && _unmapped(context, T)
+_unmapped(context, T::Type) =
     _writerstoragetype!(context, T) === T &&
     _writerextension!(context, T) === nothing &&
     _writerkind!(context, T) isa ArrowTypes.ListKind
