@@ -886,13 +886,7 @@ function _fixedlistpart(spec, v::AbstractVector, context, N::Int=0)
             return _constructhiddenpart(spec, length(v), context)
         end
         column = _errname(context, _specname(spec))
-        v = _uninferred(
-            _tensorstorage,
-            v,
-            shape,
-            column,
-            spec.children[1].type,
-        )::AbstractVector
+        v = _uninferred(_tensorstorage, v, shape, column)::AbstractVector
     end
     R = Base.nonmissingtype(_eltypeof(v))
     t =

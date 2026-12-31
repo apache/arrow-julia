@@ -232,20 +232,30 @@ Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
         @test isequal(Arrow.Table(take!(io)).x, [A, missing])
         @test_throws "column x" bytesof((x=[[["a" "b"]]],))
         for mark in (identity, Arrow.RunEndEncode), batchsize in (1, 3)
-            Arrow.Writer(IOBuffer(); batchsize) do w
-                Arrow.write(w, (x=mark([["a" "b"]]),))
-                for m in ([:c :d], Any[:c :d], Any[:c "d"])
-                    @test_throws "column x" Arrow.write(w, (x=[m],))
-                    @test_throws "column x" Arrow.write(w, (x=[[m]],))
+            # Mapped elements lower to the schema's type, as in every column.
+            for (first, laters) in (
+                "a" => ([:c :d], Any[:c :d], Any[:c "d"]),
+                1 => (
+                    [TensorElement(5) TensorElement(6)],
+                    Any[TensorElement(5) 6],
+                    [TensorElement(5) TensorElement(missing)],
+                ),
+            )
+                Arrow.Writer(io; batchsize) do w
+                    a = Union{Missing,typeof(first)}[first first]
+                    Arrow.write(w, (x=mark([a]), y=mark([a[1]])))
+                    for m in laters
+                        Arrow.write(w, (x=[m], y=[m[2]]))
+                        @test_throws "column x" Arrow.write(w, (x=[[m]], y=[m[2]]))
+                    end
                 end
+                t = Arrow.Table(take!(io))
+                @test isequal([m[2] for m in t.x], t.y)
+                @test all(isequal(first isa Int ? 5 : "c"), [m[1] for m in t.x[2:end]])
             end
             Arrow.Writer(IOBuffer(); batchsize) do w
                 Arrow.write(w, (x=mark([[1 2]]),))
-                for m in (
-                    FieldsArray(100, 200),
-                    TaggedArray("tag"),
-                    fill(TensorElement(5), 1, 2),
-                )
+                for m in (FieldsArray(100, 200), TaggedArray("tag"))
                     @test_throws "column x" Arrow.write(w, (x=[m],))
                     @test_throws "column x" Arrow.write(w, (x=Any[missing, m],))
                 end

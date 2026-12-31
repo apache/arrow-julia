@@ -686,10 +686,9 @@ Base.@nospecializeinfer function _writepartition!(
         if w.st !== nothing
             f = (w.schema::AC.Schema).fields[j]
             runs = f.type isa AC.RunEndEncodedType
-            runs && (f = f.children[2])
-            if _tensorshape(f) !== nothing
+            if _tensorshape(runs ? f.children[2] : f) !== nothing
                 values = runs ? col.data : _dictsource(col)
-                data = _uninferred(_latertensor, name, values, f.children[1])
+                data = _uninferred(_latertensor, name, values)
                 columns[j] = runs ? _uninferred(RunEndEncode, data) : data
                 continue
             end
@@ -1030,42 +1029,23 @@ function _narrowcolumn(name::String, @nospecialize(col::AbstractVector))
     return narrowed === nothing ? col : narrowed
 end
 
-# The rows of a later table's column for a tensor field, whose builder takes any
-# arrays of its shape. It would also take the contents of a mapped array, and
-# store mapped elements without their label, so those are refused here.
-function _latertensor(name, col, item::AC.Field)
+# The rows of a later table's column for a tensor field. Its builder takes any
+# arrays of its shape, so it would take the contents of a mapped array.
+function _latertensor(name, col)
     all(ismissing, col) && return fill(missing, length(col))
     context = _WriterContext(name)
-    labelled = _arrowtypesextension(item) !== nothing
-    checked = Base.IdSet{Type}()
     for x in col
         x === missing && continue
         T = typeof(x)
-        T in checked && continue
         T <: AbstractArray && _unmapped(context, T) || throw(
             ArgumentError(
                 "column $name holds $T values, but the schema has a tensor; convert " *
                 "the rows to arrays first",
             ),
         )
-        E = eltype(T)
-        # An abstract element type tells nothing: the elements themselves do.
-        types = _arrowtypesconcreteorunion(E) ? Base.uniontypes(E) : _observedtypes(x)
-        any(S -> S !== Missing && _mappedelement(context, S), types) &&
-            !labelled &&
-            throw(
-                ArgumentError(
-                    "column $name holds $T values, but the schema's tensor elements " *
-                    "have no label or mapping; convert the elements first",
-                ),
-            )
-        _arrowtypesconcreteorunion(E) && push!(checked, T)
     end
     return col
 end
-_observedtypes(x) = unique(typeof(y) for y in x)
-_mappedelement(context, T) =
-    _writerstoragetype!(context, T) !== T || _writerextension!(context, T) !== nothing
 
 """
 Call `f(cols, nrows)` for consecutive record batches of at most `batchsize`

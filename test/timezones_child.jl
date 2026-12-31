@@ -107,17 +107,24 @@ end
                 Arrow.Writer(io; batchsize) do w
                     Arrow.write(w, (ts=mark(nullable),))
                     Arrow.write(w, (ts=ts,))
-                    # Every element must have the column's zone, not only the first.
-                    for z in (mixed[2], ZonedTimestamp(mixed[2])), a in (z, missing, zs[1])
-                        @test_throws "America/Denver" Arrow.write(w, (ts=[Any[a z]],))
-                    end
-                    @test_throws "column ts" Arrow.write(w, (ts=[fill(mixed[2], 1, 2)],))
                 end
                 table = Arrow.Table(take!(io))
                 for t in (table, Arrow.Table(take!(Arrow.write(io, table; batchsize))))
                     @test eltype(t.ts) == Union{Missing,Matrix{Union{Missing,Dnv}}}
                     @test isequal(t.ts, vcat(nullable, ts))
                 end
+                # As in every column, a later table's times take the column's zone.
+                later = [Any[a z] for a in (mixed[2], missing, zs[1]) for z in mixed]
+                Arrow.Writer(io; batchsize) do w
+                    Arrow.write(w, (ts=mark(nullable), t=[zs[1], missing]))
+                    for m in later
+                        Arrow.write(w, (ts=[m], t=[m[2]]))
+                    end
+                end
+                t = Arrow.Table(take!(io))
+                @test eltype(t.ts) == Union{Missing,Matrix{Union{Missing,Dnv}}}
+                @test isequal(t.ts, vcat(nullable, later))
+                @test eltype(t.t) == Union{Missing,Dnv}
                 for S in (Stamp, AnyStamp)
                     @test_throws "convert the elements" Arrow.write(
                         IOBuffer(),

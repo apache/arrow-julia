@@ -56,7 +56,6 @@ end
 # millisecond timestamp, matching Arrow 2.x, instead of falling through to
 # reflected-struct lowering of the zone's whole transition table.
 iszonedtype(T::Type) = T === TimeZones.ZonedDateTime
-zonename(x::TimeZones.ZonedDateTime) = String(TimeZones.name(TimeZones.timezone(x)))
 
 # One column carries one zone (the descriptor has one timezone slot), so
 # mixed zones refuse with a normalization hint. An empty or all-missing

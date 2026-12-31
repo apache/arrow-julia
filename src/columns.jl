@@ -2667,42 +2667,11 @@ function _tensorvalue(flat, shape, perm)
     return perm == Tuple(1:N) ? physical : permutedims(physical, perm)
 end
 
-# The timestamp builder stores the instant of a value from any zone, so rows for
-# a field with a zone must have that zone in all their elements.
-function _checktensorzones(v, timezone, name)
-    for row in v
-        row isa AbstractArray || continue
-        for x in row
-            zone = if x isa Durations.ZonedTimestamp
-                Durations.zonename(typeof(x))
-            elseif _zonedwritertype(typeof(x))
-                ext = Base.get_extension(@__MODULE__, :ArrowTimeZonesExt)
-                _uninferred(ext.zonename, x)::String
-            else
-                continue
-            end
-            zone == timezone || throw(
-                ArgumentError(
-                    "column $name requires tensor elements in $timezone, not $zone",
-                ),
-            )
-            # The element type of values as read names the zone of all of them.
-            isconcretetype(Base.nonmissingtype(eltype(row))) &&
-                x isa Durations.ZonedTimestamp &&
-                break
-        end
-    end
-    return nothing
-end
-
 # Tensor rows as their row-major storage values.
-function _tensorstorage(v::AbstractVector, (shape, perm), name, item)
+function _tensorstorage(v::AbstractVector, (shape, perm), name)
     N = length(shape)
     logicalshape = map(i -> shape[i], perm)
     inverse = invperm(perm)
-    if item isa AC.TimestampType && _timestampzone(item) !== nothing
-        _checktensorzones(v, item.timezone, name)
-    end
     return map(v) do row
         row === missing && return missing
         row isa AbstractArray && size(row) == logicalshape ||
