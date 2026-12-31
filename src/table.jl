@@ -1280,6 +1280,7 @@ end
 
 function _facadesinglecolumn(f::AC.Field, d::AC.ArrayData, arrowtypes::_ArrowTypesContext)
     _chargevector!(arrowtypes.budget, AbstractVector, 1, "batch column parts")
+    _lifts(f, arrowtypes) && return _liftedcolumn(f, AC.ArrayData[d], arrowtypes)
     return _facadecolumn(f, AbstractVector[_batchcolumn(f, d, arrowtypes)], arrowtypes)
 end
 
@@ -1308,9 +1309,18 @@ function _buildcolumns(
     builds = Vector{Any}(nothing, m)
     jobs = Tuple{Int,Int}[]   # (output column, string chunk or 0 for the whole column)
     rows = ntasks > 1 ? _STRING_CHUNK_ROWS : typemax(Int)
+    # Count new Symbols across columns and batches before conversion starts.
+    # Freeze the slot plan before view-building tasks can read it.
+    new = Set{String}()
     for (p, i) in enumerate(idxs)
         f = fields[i]
-        _viewable(f) || continue
+        viewable = _viewable(f)
+        if _hasarrowtypesextension(f)
+            for batch in batches
+                _planlabels!(views, f, batch.columns[i], nothing, new; convert=viewable)
+            end
+        end
+        viewable || continue
         if _isstringlayout(f.type)
             datas = _columndatas(batches, i)
             T = _vieweltype(f, datas, views)
@@ -1325,6 +1335,7 @@ function _buildcolumns(
             push!(jobs, (p, 0))
         end
     end
+    isempty(views.labels.slots) || _convertlabels!(views)
     _foreach(length(jobs), ntasks) do q, _
         p, k = jobs[q]
         if k == 0
@@ -1347,6 +1358,9 @@ end
 
 function _facadebatchcolumn(f::AC.Field, batches, i::Int, arrowtypes::_ArrowTypesContext)
     _chargevector!(arrowtypes.budget, AbstractVector, length(batches), "batch column parts")
+    !isempty(batches) &&
+        _lifts(f, arrowtypes) &&
+        return _liftedcolumn(f, _columndatas(batches, i), arrowtypes)
     parts =
         AbstractVector[_batchcolumn(f, batch.columns[i], arrowtypes) for batch in batches]
     return _facadecolumn(f, parts, arrowtypes)

@@ -1798,10 +1798,9 @@ end
         ID[missing, missing],
     )
     for values in idcases, file in (false, true)
-        expected =
-            Any[row === missing ? missing : ArrowTypesTestID[row...] for row in values]
         table = arrowtypes_test_table((value=values,); file=file)
-        @test isequal(table.value, expected)
+        @test isequal(table.value, values)
+        @test eltype(table.value) === ID
         field = getfield(table, :schema).fields[1]
         @test field.type isa ARROWTYPES_TEST_AC.FixedSizeListType
         @test field.nullable
@@ -1815,14 +1814,10 @@ end
         fill(missing, 16)...,
         (ArrowTypesTestLabel(payload), ArrowTypesTestLabel("tail")),
     ]
-    expectedlabels = Any[
-        fill(missing, 16)...,
-        ArrowTypesTestLabel[ArrowTypesTestLabel(payload), ArrowTypesTestLabel("tail")],
-    ]
     for file in (false, true)
         bytes = arrowtypes_test_bytes((value=labels,); file=file)
         @test length(bytes) < 3 * length(payload)
-        @test isequal(Arrow.Table(bytes).value, expectedlabels)
+        @test isequal(Arrow.Table(bytes).value, labels)
     end
     alllabels = Union{Missing,LabelRow}[missing, missing]
     for file in (false, true)
@@ -1850,17 +1845,10 @@ end
         missing,
         (inner=(ArrowTypesTestLabel(payload), ArrowTypesTestLabel("tail")),),
     ]
-    expectednested = Any[
-        missing,
-        Pair{String,Any}["inner" => ArrowTypesTestLabel[
-            ArrowTypesTestLabel(payload),
-            ArrowTypesTestLabel("tail"),
-        ],],
-    ]
     for file in (false, true)
         bytes = arrowtypes_test_bytes((value=nested,); file=file)
         @test length(bytes) < 3 * length(payload)
-        @test isequal(Arrow.Table(bytes).value, expectednested)
+        @test isequal(Arrow.Table(bytes).value, nested)
     end
 end
 
@@ -2007,7 +1995,7 @@ end
     for file in (false, true)
         table = arrowtypes_test_table((value=values,); file=file)
         @test isequal(table.value, values)
-        @test eltype(table.value) === T
+        @test eltype(table.value) === Union{Missing,Arrow.ListValue{ArrowTypesTestID}}
     end
 end
 
@@ -2020,17 +2008,19 @@ end
     nothingmixed = Union{Nothing,String}[nothing, "six", nothing]
     nested =
         [Mixed[missing, ArrowTypesTestID(7), "eight"], Mixed[ArrowTypesTestID(9)], Mixed[]]
+    # Unlabelled strings beside labelled values read as every string does.
+    readtype(x) = x isa String ? Arrow.DataStrings.DataString : typeof(x)
 
     for file in (false, true)
         table = arrowtypes_test_table((; same, mixed, nothingmixed, nested); file=file)
         @test table.same == same
         @test typeof.(table.same) == typeof.(same)
         @test isequal(table.mixed, mixed)
-        @test typeof.(table.mixed) == typeof.(mixed)
+        @test typeof.(table.mixed) == readtype.(mixed)
         @test isequal(table.nothingmixed, nothingmixed)
-        @test typeof.(table.nothingmixed) == typeof.(nothingmixed)
+        @test typeof.(table.nothingmixed) == readtype.(nothingmixed)
         @test isequal(table.nested, nested)
-        @test [typeof.(row) for row in table.nested] == [typeof.(row) for row in nested]
+        @test [typeof.(row) for row in table.nested] == [readtype.(row) for row in nested]
 
         fields = getfield(table, :schema).fields
         for field in fields[1:3]
@@ -2105,16 +2095,12 @@ end
     )
     for values in structcases, inputfile in (false, true)
         bytes = arrowtypes_test_bytes((value=values,); file=inputfile)
-        # A struct with an ArrowTypes-labelled child keeps `Pair` rows.
-        expected = Any[
-            row === missing ? missing : Pair{String,Any}["u" => row.u] for row in values
-        ]
-        @test isequal(Arrow.Table(bytes).value, expected)
+        @test isequal(Arrow.Table(bytes).value, values)
         for sourcekind in (:table, :stream), outputfile in (false, true)
             source = sourcekind === :table ? Arrow.Table(bytes) : Arrow.Stream(bytes)
             @test isequal(
                 Arrow.Table(arrowtypes_test_bytes(source; file=outputfile)).value,
-                expected,
+                values,
             )
         end
     end
@@ -2123,15 +2109,14 @@ end
         missing,
         (ArrowTypesTestLogicalUnion("seven"), ArrowTypesTestLogicalUnion(Int64(8))),
     ]
-    expectedfixed = Any[missing, collect(only(skipmissing(fixed)))]
     for inputfile in (false, true)
         bytes = arrowtypes_test_bytes((value=fixed,); file=inputfile)
-        @test isequal(Arrow.Table(bytes).value, expectedfixed)
+        @test isequal(Arrow.Table(bytes).value, fixed)
         for sourcekind in (:table, :stream), outputfile in (false, true)
             source = sourcekind === :table ? Arrow.Table(bytes) : Arrow.Stream(bytes)
             @test isequal(
                 Arrow.Table(arrowtypes_test_bytes(source; file=outputfile)).value,
-                expectedfixed,
+                fixed,
             )
         end
     end
@@ -3917,7 +3902,7 @@ end
     end
 end
 
-@testset "retained Map rejects keyssorted relabeling" begin
+@testset "retained Map keeps its declared key order" begin
     keyfield, keydata = ARROWTYPES_TEST_AC.fromjulia("key", Int32[1, 3])
     valuefield, valuedata = ARROWTYPES_TEST_AC.fromjulia("value", Int32[2, 4])
     structtype = ARROWTYPES_TEST_AC.StructType()
@@ -3960,19 +3945,9 @@ end
         for sourcekind in (:table, :stream), outputfile in (false, true)
             source =
                 sourcekind === :table ? Arrow.Table(inputbytes) : Arrow.Stream(inputbytes)
-            # A Dict's entries take its hash order: rows that come out sorted
-            # keep the declared order, and others are refused.
-            err = try
-                back = Arrow.Table(arrowtypes_test_bytes(source; file=outputfile))
-                @test back.value == expected
-                nothing
-            catch e
-                e
-            end
-            err === nothing || @test occursin(
-                "not sorted by its physical key storage",
-                sprint(showerror, err),
-            )
+            # A `Dict`'s entries take the declared key order.
+            back = Arrow.Table(arrowtypes_test_bytes(source; file=outputfile))
+            @test back.value == expected
         end
     end
 
@@ -4262,7 +4237,7 @@ end
                 sourcekind === :table ? Arrow.Table(inputbytes) : Arrow.Stream(inputbytes)
             outputbytes = arrowtypes_test_bytes(source; file=outputfile)
             outputtable = Arrow.Table(outputbytes)
-            @test getproperty.(first.(only(outputtable.value)), :value) == Int64[1, 2]
+            @test [k.value for (k, _) in only(outputtable.value)] == Int64[1, 2]
         end
 
         replacement = Arrow.Table(inputbytes)
@@ -4961,9 +4936,9 @@ end
         @test listtable.list == lists
         @test all(x -> eltype(x) === ArrowTypesTestID, listtable.list)
 
-        # An unmarked Arrow Struct keeps the facade's ordered Pair-vector
-        # row representation. Its marked children still lift recursively.
         rowtable = arrowtypes_test_table((row=rows,); file=file)
+        @test rowtable.row == rows
+        @test eltype(rowtable.row) === eltype(rows)
         gotrows = arrowtypes_test_rowdict.(rowtable.row)
         @test getindex.(gotrows, "id") == getproperty.(rows, :id)
         @test getindex.(gotrows, "label") == getproperty.(rows, :label)
@@ -4987,8 +4962,8 @@ end
         gotlists = [arrowtypes_test_rowdict.(row) for row in listtable.list]
         wantlists = [arrowtypes_test_rowdict.(row) for row in lists]
         @test gotlists == wantlists
-        @test eltype(listtable.list) === Vector{Vector{Pair{String,Any}}}
-        @test all(row -> eltype(row) === Vector{Pair{String,Any}}, listtable.list)
+        @test listtable.list == lists
+        @test eltype(listtable.list) === Arrow.ListValue{eltype(members)}
         @test all(
             member -> arrowtypes_test_rowdict(member)["id"] isa ArrowTypesTestID,
             Iterators.flatten(listtable.list),
@@ -6078,16 +6053,12 @@ end
             if !present[i]
                 push!(expected, missing)
             elseif parentkind === :struct
-                # Labelled children keep `Pair` rows; native ones read as NamedTuples.
-                push!(
-                    expected,
-                    marked ? Pair{String,Any}[childname => logical(physical[i])] :
-                    NamedTuple{(Symbol(childname),)}((physical[i],)),
-                )
+                push!(expected, NamedTuple{(Symbol(childname),)}((logical(physical[i]),)))
             else
                 lo = 2 * (i - 1) + 1
-                values = [logical(physical[j]) for j = lo:(lo + 1)]
-                push!(expected, marked ? values : Tuple(values))
+                row = (logical(physical[lo]), logical(physical[lo + 1]))
+                # A fixed-size list of nullable items reads as a `ListValue`.
+                push!(expected, childnullable ? collect(row) : row)
             end
         end
 
@@ -6109,12 +6080,7 @@ end
                     if marked
                         logicalchildren = Any[]
                         for row in rewritten.value
-                            row === missing && continue
-                            if parentkind === :struct
-                                push!(logicalchildren, last(only(row)))
-                            else
-                                append!(logicalchildren, row)
-                            end
+                            row === missing || append!(logicalchildren, row)
                         end
                         @test all(
                             x -> x === missing || x isa ArrowTypesTestID,
@@ -6158,14 +6124,9 @@ end
             push!(batches, ARROWTYPES_TEST_AC.RecordBatch(schema, [parentdata], 2))
         end
         expected = if parentkind === :struct
-            Any[missing, missing, Pair{String,Any}["id" => ArrowTypesTestID(7)], missing]
+            Any[missing, missing, (id=ArrowTypesTestID(7),), missing]
         else
-            Any[
-                missing,
-                missing,
-                ArrowTypesTestID[ArrowTypesTestID(7), ArrowTypesTestID(8)],
-                missing,
-            ]
+            Any[missing, missing, (ArrowTypesTestID(7), ArrowTypesTestID(8)), missing]
         end
 
         for inputfile in (false, true)
@@ -6232,18 +6193,9 @@ end
         push!(batches, ARROWTYPES_TEST_AC.RecordBatch(schema, [parentdata], 2))
     end
     expected = Any[
-        Pair{String,Any}["inner" => ArrowTypesTestID[
-            ArrowTypesTestID(1),
-            ArrowTypesTestID(2),
-        ],],
-        Pair{String,Any}["inner" => ArrowTypesTestID[
-            ArrowTypesTestID(3),
-            ArrowTypesTestID(4),
-        ],],
-        Pair{String,Any}["inner" => ArrowTypesTestID[
-            ArrowTypesTestID(5),
-            ArrowTypesTestID(6),
-        ],],
+        (inner=(ArrowTypesTestID(1), ArrowTypesTestID(2)),),
+        (inner=(ArrowTypesTestID(3), ArrowTypesTestID(4)),),
+        (inner=(ArrowTypesTestID(5), ArrowTypesTestID(6)),),
         missing,
     ]
 
@@ -6375,9 +6327,9 @@ end
     # An unknown label reads its storage, here a struct of unlabelled fields
     # (typed rows, as the same struct without a label).
     expected = (
-        Vector{Pair{String,Any}},
-        Vector{Pair{Any,Any}},
-        Vector{ArrowTypesTestID},
+        @NamedTuple{id::ArrowTypesTestID},
+        Arrow.MapValue{Int64,ArrowTypesTestID},
+        NTuple{2,ArrowTypesTestID},
         @NamedTuple{plain::Int64},
     )
 
@@ -6392,8 +6344,8 @@ end
     fixedschema = ARROWTYPES_TEST_AC.Schema([fixedfield])
     fixedbatch = ARROWTYPES_TEST_AC.RecordBatch(fixedschema, [fixeddata], 2)
     fixedvalues = [
-        ArrowTypesTestID[ArrowTypesTestID(1), ArrowTypesTestID(2)],
-        ArrowTypesTestID[ArrowTypesTestID(3), ArrowTypesTestID(4)],
+        (ArrowTypesTestID(1), ArrowTypesTestID(2)),
+        (ArrowTypesTestID(3), ArrowTypesTestID(4)),
     ]
 
     for file in (false, true)
@@ -6413,8 +6365,7 @@ end
             Arrow.writestream(fixedschema, [fixedbatch])
         fixedtable = Arrow.Table(fixedbytes)
         @test fixedtable.fixed == fixedvalues
-        @test eltype(fixedtable.fixed) === Vector{ArrowTypesTestID}
-        @test all(row -> eltype(row) === ArrowTypesTestID, fixedtable.fixed)
+        @test eltype(fixedtable.fixed) === NTuple{2,ArrowTypesTestID}
     end
 end
 
@@ -6920,15 +6871,7 @@ end
         children=[structchilddata],
         nullcount=0,
     )
-    push!(
-        nested,
-        (
-            "Struct",
-            structfield,
-            structdata,
-            Any[Pair{String,Any}["d" => missing], Pair{String,Any}["d" => missing]],
-        ),
-    )
+    push!(nested, ("Struct", structfield, structdata, Any[(d=missing,), (d=missing,)]))
 
     listchild, listchilddata =
         unknownnulldictionary("item", "JuliaLang.ArrowTests.UnknownNullList")
@@ -6976,7 +6919,7 @@ end
             "Map",
             mapfield,
             mapdata,
-            Any[Pair{Any,Any}[Int32(1) => missing], Pair{Any,Any}[Int32(2) => missing]],
+            Any[Dict(Int32(1) => missing), Dict(Int32(2) => missing)],
         ),
     )
 

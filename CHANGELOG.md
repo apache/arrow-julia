@@ -33,6 +33,11 @@
 - Run-end encoded `nothing`s and other registered values stored as Arrow Null read as
   themselves instead of `missing`. A run-end encoded union takes its nullability from
   its children.
+- Named tuples, tuples, lists, and dictionaries that hold `Symbol`s, `UUID`s, or other
+  registered types read as typed rows, and large columns of registered structs read
+  within the default limits (#622).
+- `Arrow.MapValue`s with repeated keys compare all their entries, also in a scan's
+  filter. Different rows could compare equal, and a row could differ from itself.
 - Tensor columns with Null elements read correctly, as do zero-dimensional tensors
   on Julia 1.10. Tensor tables can be rewritten even when a batch has only missing rows.
 - `dictencode` preserves the metadata of unencoded `UUID` columns read from Arrow,

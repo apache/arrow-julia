@@ -36,8 +36,13 @@ function _existingjlsymbol(name::AbstractString)
     # Checked as a `String`: other packages add methods to the iteration of
     # other string types.
     name isa String || return _existingjlsymbol(String(name)::String)
-    occursin('\0', name) && return nothing
     ncodeunits(name) <= _MAX_ARROWTYPE_SCHEMA_NAME_BYTES || return nothing
+    return _existingsymbolvalue(name)
+end
+
+# A Symbol value, unlike a schema name, may be longer than 4096 bytes.
+function _existingsymbolvalue(name::String)
+    occursin('\0', name) && return nothing
     pointer = ccall(:jl_symbol_lookup, Ptr{Cvoid}, (Cstring,), name)
     return pointer == C_NULL ? nothing : Symbol(name)
 end
@@ -139,18 +144,21 @@ function _facadefromarrow(T::Type, f::AC.Field, storage)
     name = _fieldmetavalue(f, _EXTENSION_NAME_KEY)
     (name === nothing || _facadejuliatype(name, typeof(storage)) !== T) && return nothing
     # `storage`'s type is known at run time; see `_uninferred`.
-    T === UUIDs.UUID &&
-        return UUIDs.UUID(ntoh(_uninferred(ArrowTypes._cast, UInt128, storage)::UInt128))
-    T === Bool && return storage != 0
-    T <: Union{Int128,UInt128} && return _uninferred(ArrowTypes._cast, T, storage)
-    T <: Union{Dates.Month,Dates.Year} && return convert(T, Dates.Month(storage))
-    T === Dates.CompoundPeriod && return _compoundperiod(storage)
-    return convert(T, storage)
+    return _uninferred(_facadevalue, T, storage)
 end
+
+_facadevalue(::Type{UUIDs.UUID}, storage) =
+    UUIDs.UUID(ntoh(ArrowTypes._cast(UInt128, storage)))
+_facadevalue(::Type{Bool}, storage) = storage != 0
+_facadevalue(::Type{T}, storage) where {T<:Union{Int128,UInt128}} =
+    ArrowTypes._cast(T, storage)
+_facadevalue(::Type{T}, storage) where {T<:Union{Dates.Month,Dates.Year}} =
+    convert(T, Dates.Month(storage))
+_facadevalue(::Type{T}, storage) where {T} = convert(T, storage)
 
 # Keep the three components independent. divrem preserves the sign of each
 # remainder, even at typemin, and hours never carry into calendar days.
-function _compoundperiod(x::_MonthDayNano)
+function _facadevalue(::Type{Dates.CompoundPeriod}, x::_MonthDayNano)
     years, months = divrem(x.months, 12)
     micros, nanos = divrem(x.nanos, 1000)
     millis, micros = divrem(micros, 1000)
@@ -1607,15 +1615,19 @@ function _arrowtypesfromarrow(ctx::_ArrowTypesContext, T, f::AC.Field, storage)
             AC.checked_mul(Int64(length(storage)), Int64(160)),
             "ArrowTypes struct hook dispatch",
         )
-        values = Tuple(storage)
-        if isdefined(ArrowTypes, :fromarrowstruct)
-            fromstruct = getfield(ArrowTypes, :fromarrowstruct)
-            applicable(fromstruct, T, Val(names), values...) &&
-                return fromstruct(T, Val(names), values...)
-        end
-        return ArrowTypes.fromarrow(T, values...)
+        return _fromarrowstruct(T, Val(names), Tuple(storage))
     end
     return ArrowTypes.fromarrow(T, storage)
+end
+
+# Older ArrowTypes 2.x releases provide only the positional hook.
+@inline function _fromarrowstruct(::Type{T}, names, values::Tuple) where {T}
+    if isdefined(ArrowTypes, :fromarrowstruct)
+        fromstruct = getfield(ArrowTypes, :fromarrowstruct)
+        applicable(fromstruct, T, names, values...) &&
+            return fromstruct(T, names, values...)
+    end
+    return ArrowTypes.fromarrow(T, values...)
 end
 
 function _arrowtypesvalue(ctx::_ArrowTypesContext, f::AC.Field, x)
@@ -1689,10 +1701,10 @@ _maxnewsymbols(ctx::_ArrowTypesContext) =
 function _liftsymbol!(ctx::_ArrowTypesContext, s::AbstractString, name::AbstractString)
     # As a `String`: see `_existingjlsymbol`.
     s isa String || return _liftsymbol!(ctx, String(s)::String, name)
-    symbol = _existingjlsymbol(s)
+    symbol = _existingsymbolvalue(s)
     symbol === nothing || return symbol
     occursin('\0', s) && _symbolnulerror(ctx, s, name)
-    # Top-level columns were counted before conversion (`_checknewsymbols`).
+    # A labelled column was counted before conversion (`_checknewsymbols`).
     ctx.newsymbols < _maxnewsymbols(ctx) || _symbollimiterror(ctx, name, false)
     ctx.budget === nothing ||
         _charge!(ctx.budget, Int64(ncodeunits(s)), "interned Symbol values")
@@ -1714,8 +1726,12 @@ end
 @noinline function _symbollimiterror(ctx::_ArrowTypesContext, name, column::Bool)
     limit = _maxnewsymbols(ctx)
     # `repr` of a Symbol runs Base code that other packages invalidate.
-    sym = _uninferred(repr, Symbol(name))::String
-    hint = column ? ", or read the column as strings with select=[$sym => String]" : ""
+    hint = if column
+        sym = _uninferred(repr, Symbol(name))::String
+        ", or read the column as strings with select=[$sym => String]"
+    else
+        ""
+    end
     throw(
         AC.ValidationError(
             "$(column ? "column" : "field") $name holds more than $limit Symbol values " *
@@ -1726,25 +1742,29 @@ end
     )
 end
 
-# A JuliaLang.Symbol column's new names, counted (deduplicated) before any
-# is created, so a refused read leaves no Symbols behind.
-function _checknewsymbols(ctx::_ArrowTypesContext, f::AC.Field, col::AbstractVector)
+# Count distinct names before converting the planned columns. A filter with
+# a limit or offset plans only the next batch against the remaining allowance.
+function _checknewsymbols(
+    ctx::_ArrowTypesContext,
+    f::AC.Field,
+    col::AbstractVector;
+    nested::Bool,
+    new::Set{String}=Set{String}(),
+    live=nothing,
+)
     limit = _maxnewsymbols(ctx) - ctx.newsymbols
-    new = Set{String}()
-    charged = Int64(0)
-    for x in col
+    for i in eachindex(col)
+        live === nothing || live[i] || continue
+        x = col[i]
         x isa AbstractString || continue
-        _existingjlsymbol(x) === nothing || continue
+        x = String(x)::String
+        _existingsymbolvalue(x) === nothing || continue
         occursin('\0', x) && _symbolnulerror(ctx, x, f.name)
         x in new && continue
-        length(new) < limit || _symbollimiterror(ctx, f.name, true)
-        # The set's entry and its copy of the name, returned below.
-        bytes = Int64(ncodeunits(x) + 64)
-        ctx.budget === nothing || _charge!(ctx.budget, bytes, "new Symbol name count")
-        charged += bytes
-        push!(new, String(x))
+        length(new) < limit || _symbollimiterror(ctx, f.name, !nested)
+        _chargedictentry!(ctx.budget, String, Nothing, "new Symbol name count")
+        push!(new, x)
     end
-    ctx.budget === nothing || _refund!(ctx.budget, charged)
     return nothing
 end
 
@@ -1755,7 +1775,8 @@ end
 function _arrowtypescolumn(
     f::AC.Field,
     col::AbstractVector,
-    ctx::_ArrowTypesContext=_ArrowTypesContext(),
+    ctx::_ArrowTypesContext=_ArrowTypesContext();
+    nested::Bool=false,
 )
     has_label, target, _ = _arrowtypestarget(ctx, f)
     has_registered_child = any(
@@ -1779,7 +1800,8 @@ function _arrowtypescolumn(
         # lifting below, which converts its raw-domain leaves in place.
         return _publiccolumn(f, _postconvertfield(f, col, ctx.budget), ctx.budget)
     end
-    target === Symbol && _checknewsymbols(ctx, f, col)
+    # `col`'s type is known at run time; see `_uninferred`.
+    target === Symbol && _uninferred(_checknewsymbols, ctx, f, col; nested)
     _chargevector!(ctx.budget, Any, length(col), "ArrowTypes lifting workspace")
     # `f` is an immutable struct held inline in this frame: box it once,
     # behind a call boundary the optimizer cannot fold away, so the dynamic

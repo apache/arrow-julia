@@ -81,9 +81,10 @@ or heavily repeated dictionary values.
 
 A `Symbol` column (Julia's `JuliaLang.Symbol` extension) creates the `Symbol`s
 this process has not seen yet, and Julia never frees them, so a read (or one
-stream batch) creates at most `max_new_symbols`; a column needing more is
-refused before any of its values is converted. `select=[:col => String]` reads
-such a column as strings instead.
+stream batch) creates at most `max_new_symbols`. A filter with a limit or
+offset checks each batch against the remaining allowance. Symbols from
+earlier batches remain interned if a later batch exceeds it.
+`select=[:col => String]` reads a Symbol column as strings instead.
 
 Pass a `Limits` value as the `limits` keyword to [`Arrow.Table`](@ref) or
 [`Arrow.Stream`](@ref).

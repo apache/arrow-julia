@@ -743,12 +743,20 @@ function _offsetruns!(
     return chunks
 end
 
-# The bytes the values of string batch `d` reference: its data span, or its
-# variadic buffers.
-_stringbytes(d::AC.ArrayData) =
-    d.type isa AC.ViewType ?
-    sum(k -> d.buffers[k].len, 3:length(d.buffers); init=Int64(0)) :
-    d.len == 0 ? Int64(0) : _withoffsets(o -> Int64(o[end]) - Int64(o[1]), d)
+# String copies pay for every reference, even when many view entries
+# refer to the same bytes. Null entries may contain arbitrary lengths.
+function _stringbytes(d::AC.ArrayData)
+    d.len == 0 && return Int64(0)
+    d.type isa AC.ViewType || return _withoffsets(o -> Int64(o[end]) - Int64(o[1]), d)
+    views = AC.rolebuffer(d, AC.VIEWS)
+    bytes = Int64(0)
+    for i = 1:d.len
+        AC.isvalid_at(d, i) || continue
+        len = AC.loadat(views, Int32, AC._viewbase(d, i))
+        bytes = AC.checked_add(bytes, Int64(len))
+    end
+    return bytes
+end
 
 """
 Plan the column of string or binary batches `datas` with element type `T`:
@@ -1195,7 +1203,7 @@ function _gatherstrings(::Type{T}, rows, isnull, value) where {T}
     if B === String
         out = Vector{T}(undef, length(rows))
         for (k, i) in enumerate(rows)
-            out[k] = isnull(i) ? missing : unsafe_string(value(i)...)
+            out[k] = isnull(i) ? _nullstring(T) : unsafe_string(value(i)...)
         end
         return out
     end
@@ -1260,6 +1268,9 @@ function _ownedpoolvalue(x::Union{DataStrings.DataString,DataStrings.DataBytes})
     return typeof(x)(_StringPayload(x.p.a, UInt64(0)), data)
 end
 
+# A null in a column of `T` strings. No row holds it when `T` lacks `Missing`.
+_nullstring(::Type{T}) where {T} = Missing <: T ? missing : ""
+
 # `String`s of an offsets-based chunk, read from the batch's data.
 function _offsetstrings!(
     out,
@@ -1275,9 +1286,11 @@ function _offsetstrings!(
         p = AC.sliceptr(src) - a
         for k = c.first:c.last
             o = Int64(offsets[k])
+            n = Int(Int64(offsets[k + 1]) - o)
+            # C data gives a column of empty strings no buffer.
             out[c.at + k] =
-                _isnullslot(validity, bitoffset, k) ? missing :
-                unsafe_string(p + o, Int(Int64(offsets[k + 1]) - o))
+                _isnullslot(validity, bitoffset, k) ? _nullstring(eltype(out)) :
+                n == 0 ? "" : unsafe_string(p + o, n)
         end
     end
     return nothing
@@ -1291,7 +1304,7 @@ function _viewstrings!(out, d::AC.ArrayData, c::_StringChunk)
     scratch = Vector{UInt8}(undef, 16)
     GC.@preserve d scratch for k = c.first:c.last
         if _isnullslot(validity, bitoffset, k)
-            out[c.at + k] = missing
+            out[c.at + k] = _nullstring(eltype(out))
             continue
         end
         p = views[k]
@@ -1434,28 +1447,84 @@ _isbulkdecimal(f::AC.Field) = f.type isa AC.DecimalType && _shareddecimal(f.type
 _decimalcolumn(f::AC.Field, d::AC.ArrayData, budget=nothing) =
     _viewcolumn(f, AC.ArrayData[d], _ViewContext(DataStrings.DataString, budget))
 
-# One read's view settings, its allocation budget, and its cache of
-# dictionary pools (built once per pool snapshot; columns building on several
-# tasks share it under the lock).
+# A shared dictionary can be reached by different rows in different batches.
+# Combine those uses before calling any hooks. A slot belongs to a specific
+# field as well as an array: the same storage can carry different labels.
+mutable struct _LabelSlots
+    live::Union{Nothing,BitVector}
+    column::Union{Nothing,AbstractVector}
+end
+
+struct _LabelContext
+    arrowtypes::_ArrowTypesContext
+    lock::ReentrantLock
+    slots::Dict{Tuple{AC.Field,AC.ArrayData},_LabelSlots}
+    # Lists of non-nullable bytes below unions. Their element type is
+    # `Union{Missing,UInt8}`: a vector or tuple of `UInt8` writes as binary, which
+    # another union child can hold.
+    bytelists::Base.IdSet{AC.Field}
+end
+_LabelContext(arrowtypes, lock) = _LabelContext(
+    arrowtypes,
+    lock,
+    Dict{Tuple{AC.Field,AC.ArrayData},_LabelSlots}(),
+    Base.IdSet{AC.Field}(),
+)
+
+# One read's view settings, its allocation budget, its cache of dictionary
+# pools (built once per pool snapshot; columns building on several tasks share
+# it under the lock), and how it converts labelled values.
 struct _ViewContext
     stringtype::Type
     budget::Union{Nothing,AllocationBudget}
     pools::IdDict{AC.ArrayData,AbstractVector}
     poolslock::ReentrantLock
+    labels::Union{Nothing,_LabelContext}
+    uniontypes::Union{Nothing,IdDict{AC.Field,Type}}  # see `_withuniontypes`
 end
-_ViewContext(stringtype::Type=DataStrings.DataString, budget=nothing) =
-    _ViewContext(stringtype, budget, IdDict{AC.ArrayData,AbstractVector}(), ReentrantLock())
+_ViewContext(stringtype::Type=DataStrings.DataString, budget=nothing) = _ViewContext(
+    stringtype,
+    budget,
+    IdDict{AC.ArrayData,AbstractVector}(),
+    ReentrantLock(),
+    nothing,
+    nothing,
+)
 # The same settings and pool cache under another allowance (`Arrow.Stream` batches).
 _ViewContext(ctx::_ViewContext, budget) =
-    _ViewContext(ctx.stringtype, budget, ctx.pools, ctx.poolslock)
+    _ViewContext(ctx.stringtype, budget, ctx.pools, ctx.poolslock, ctx.labels, nothing)
+_ViewContext(ctx::_ViewContext, labels::_LabelContext) =
+    _ViewContext(ctx.stringtype, ctx.budget, ctx.pools, ctx.poolslock, labels, nothing)
 
-# The view column of a dictionary's values, built once per pool snapshot. The
-# build runs outside the lock; a concurrent duplicate is dropped.
-function _dictpool(ctx::_ViewContext, vf::AC.Field, dict::AC.ArrayData)
+# The view column of a dictionary's values, built once per pool snapshot. An
+# unlabelled pool builds outside the lock; a concurrent duplicate is dropped.
+function _dictpool(
+    ctx::_ViewContext,
+    vf::AC.Field,
+    dict::AC.ArrayData,
+    @nospecialize(T::Type)
+)
+    E = _vieweltype(vf, AC.ArrayData[dict], ctx)
+    # Nested rows take the column's row type `T`, over the pools of all batches.
+    B = Base.nonmissingtype(T)
+    nested = !_labelled(vf, ctx) && _nestedvalue(vf) && B !== Union{}
+    nested && (E = Missing <: E ? Union{Missing,B} : B)
+    usable(pool) = pool !== nothing && (!nested || _eltypeof(pool) === E)
+    if ctx.labels !== nothing && _hasarrowtypesextension(vf)
+        # Conversion has finished. Only this field's typed pool can be reused.
+        slot = ctx.labels.slots[(vf, dict)]
+        return @lock ctx.labels.lock begin
+            usable(slot.column) || (slot.column = _viewcolumn(vf, [dict], ctx, E))
+            slot.column
+        end
+    end
     pool = @lock ctx.poolslock get(ctx.pools, dict, nothing)
-    pool === nothing || return pool
-    built = _viewcolumn(vf, AC.ArrayData[dict], ctx)
-    return @lock ctx.poolslock get!(ctx.pools, dict, built)
+    usable(pool) && return pool
+    built = _viewcolumn(vf, AC.ArrayData[dict], ctx, E)
+    return @lock ctx.poolslock begin
+        pool = get(ctx.pools, dict, nothing)
+        usable(pool) ? pool : (ctx.pools[dict] = built)
+    end
 end
 
 function _markpools!(live, data::AC.ArrayData, cached)
@@ -1498,38 +1567,45 @@ end
 """
 Whether `f` reads through this file's columns: a flat layout (as a view) or
 a list, fixed-size list, map, struct, or union of such layouts (as typed
-rows). An ArrowTypes extension label keeps the materializing path unless it
-maps to no Julia type (see `_storagelabel`) or is a fixed-shape tensor. List
-views, structs with duplicate or more than 64 field names, and layouts
-nested more than 8 deep also keep the materializing path.
+rows), with the values of labelled children converted first (see
+`_convertlabels!`). An ArrowTypes extension label on `f` itself keeps the
+materializing path unless it maps to no Julia type (see `_storagelabel`) or
+is a fixed-shape tensor or a dictionary, whose label describes its pool. List views of nested values, structs with duplicate
+or more than 64 field names, and layouts nested more than 8 deep also keep
+the materializing path.
 """
 function _viewable(f::AC.Field)
-    if _hasarrowtypesextension(f)
-        _tensorshape(f) === nothing || return true
-        if _arrowtypesextension(f) === nothing
-            _viewablechildextension(f) || return false
-        else
-            _storagelabel(f) || return false
-        end
-    end
+    _tensorshape(f) === nothing || return true
+    # IPC stores a dictionary's label on the index field, but it describes
+    # the pool. The indices themselves still read as a view.
+    _arrowtypesextension(f) === nothing ||
+        (f.type isa AC.DictionaryType && f.type.values === nothing) ||
+        _storagelabel(f) ||
+        return false
     return _viewablelayout(f)
 end
 
-function _viewablechildextension(f::AC.Field)
-    _tensorshape(f) !== nothing && return true
-    _arrowtypesextension(f) === nothing || return false
-    t = f.type
-    t isa AC.DictionaryType &&
-        t.values !== nothing &&
-        return _viewablechildextension(AC.dictvaluefield(f, t))
-    return all(_viewablechildextension, f.children)
-end
+# Whether a dictionary column of `f` keeps its category pool. Values that a label
+# can convert do not: a type's `isequal` can take different stored values for one
+# category.
+_keepspool(f::AC.Field) =
+    _tensorshape(f) !== nothing ||
+    (_arrowtypesextension(f) === nothing ? _onlytensorlabels(f) : _storagelabel(f))
+_onlytensorlabels(f::AC.Field) =
+    _tensorshape(f) !== nothing ||
+    _arrowtypesextension(f) === nothing &&
+    all(_onlytensorlabels, f.children) &&
+    (
+        !(f.type isa AC.DictionaryType) ||
+        f.type.values === nothing ||
+        _onlytensorlabels(AC.dictvaluefield(f, f.type))
+    )
 
 # Whether `f` carries an extension label that reads as its storage: a quiet
 # canonical label (`arrow.json`, `arrow.opaque`), or a label the facade does
 # not own and no ArrowTypes.jl `JuliaType` method names, which warns once
-# per process. Other labels, and labels below the top level, keep the
-# materializing path, which resolves ArrowTypes.jl hooks once per field.
+# per process. Other labels keep the materializing path, which resolves
+# ArrowTypes.jl hooks once per field.
 function _storagelabel(f::AC.Field)
     ext = _arrowtypesextension(f)
     ext === nothing && return false
@@ -1650,6 +1726,7 @@ their children's element types over `datas`, the batches being read, so a
 child whose data holds undeclared nulls widens the row type of every batch.
 """
 function _viewbasetype(f::AC.Field, ctx::_ViewContext, datas=AC.ArrayData[])
+    _labelled(f, ctx) && return Base.nonmissingtype(_labelledeltype(f, datas, ctx))
     t = f.type
     t isa AC.NullType && return Missing
     t isa AC.BoolType && return Bool
@@ -1658,8 +1735,13 @@ function _viewbasetype(f::AC.Field, ctx::_ViewContext, datas=AC.ArrayData[])
         return ctx.stringtype === String ? String : DataStrings.DataString
     (t isa Union{AC.BinaryType,AC.ViewType} || _widebinary(t)) &&
         return DataStrings.DataBytes
-    t isa AC.DictionaryType && return _viewbasetype(AC.dictvaluefield(f, t), ctx)
-    t isa AC.RunEndEncodedType && return _viewbasetype(f.children[2], ctx)
+    t isa AC.DictionaryType && return _viewbasetype(
+        _poolfield(f, t),
+        ctx,
+        AC.ArrayData[d.dictionary for d in datas],
+    )
+    t isa AC.RunEndEncodedType &&
+        return _viewbasetype(f.children[2], ctx, _childdatas(datas, 2))
     shape = _tensorshape(f)
     shape === nothing || return _tensortype(f, ctx, datas, shape)
     t isa _NestedLayout && return _rowtype(f, ctx, datas)
@@ -1667,26 +1749,35 @@ function _viewbasetype(f::AC.Field, ctx::_ViewContext, datas=AC.ArrayData[])
     return C === Nothing ? S : _storagetarget(C)
 end
 
-# Physical nulls the column's values can hold, through dictionary pools and
-# run-end values.
-function _viewnulls(f::AC.Field, d::AC.ArrayData)
+# Whether the column's values can be missing whatever its declaration says: a
+# physical null, through dictionary pools and run-end values, or a labelled value
+# that converted to `missing`.
+function _viewnulls(f::AC.Field, d::AC.ArrayData, ctx=nothing)
+    _labelled(f, ctx) && return Missing <: _eltypeof(_labelledcolumn(f, d, ctx))
     t = f.type
     t isa AC.NullType && return d.len > 0
     if t isa AC.RunEndEncodedType
-        return _viewnulls(f.children[2], d.children[2])
+        return _viewnulls(f.children[2], d.children[2], ctx)
     end
     if t isa AC.DictionaryType
         AC.nullcount(d) > 0 && return true
         dict = d.dictionary::AC.ArrayData
-        return _viewnulls(AC.dictvaluefield(f, t), dict)
+        return _viewnulls(_poolfield(f, t), dict, ctx)
     end
-    return AC.nullcount(d) > 0
+    AC.nullcount(d) > 0 || return false
+    # A null that no row holds, such as one below a missing row, does not count.
+    (ctx === nothing || ctx.labels === nothing) && return true
+    slot = get(ctx.labels.slots, (f, d), nothing)
+    live = slot === nothing ? nothing : slot.live
+    live === nothing && return true
+    return any(i -> live[i] && !AC.isvalid_at(d, i), 1:Int(d.len))
 end
 
 # The declared type decides `Missing` (`_declaredeltype` is the authority);
 # data that holds nulls a non-nullable declaration did not admit widens the
 # column, as on every other read path.
 function _vieweltype(f::AC.Field, datas, ctx::_ViewContext)
+    _labelled(f, ctx) && return _labelledeltype(f, datas, ctx)
     # A run-end column's rows are its values.
     f.type isa AC.RunEndEncodedType &&
         return _vieweltype(f.children[2], _childdatas(datas, 2), ctx)
@@ -1694,16 +1785,21 @@ function _vieweltype(f::AC.Field, datas, ctx::_ViewContext)
     B === Missing && return Missing
     # A union has no validity of its own: its children's types carry nulls.
     f.type isa AC.UnionType && return B
-    nullable = Missing <: _declaredeltype(f, true) || any(d -> _viewnulls(f, d), datas)
+    # A dictionary's index field declares its nulls. The declared type of a
+    # union pool can be `Any`, which says nothing about them.
+    declared =
+        f.type isa AC.DictionaryType ? f.nullable : Missing <: _declaredeltype(f, true)
+    nullable = declared || any(d -> _viewnulls(f, d, ctx), datas)
     return nullable ? Union{Missing,B} : B
 end
 
-function _checktimes(f::AC.Field, t::AC.TimeType, d::AC.ArrayData, budget)
+function _checktimes(f::AC.Field, t::AC.TimeType, d::AC.ArrayData, budget, live)
     perday = _timeticksperday(t.unit)
     S = t.bits == 32 ? Int32 : Int64
     col = _primitive(Union{Missing,S}, S, Nothing, d, budget)
-    for x in col
+    for (i, x) in enumerate(col)
         (x === missing || 0 <= x < perday) && continue
+        live === nothing || live[i] || continue
         P = nameof(_unitperiod(t.unit))
         throw(
             ValidationError(
@@ -1752,7 +1848,7 @@ function _batchview(T::Type, f::AC.Field, d::AC.ArrayData, ctx::_ViewContext)
     t isa AC.BoolType && return _boolvector(T, d)
     t isa AC.DictionaryType && return _dictview(T, f, t, d, ctx)
     t isa AC.RunEndEncodedType && return _runendview(T, f, d, ctx)
-    t isa AC.TimeType && _checktimes(f, t, d, budget)
+    t isa AC.TimeType && _checktimes(f, t, d, budget, _livemask(f, d, ctx))
     S, C = _fixedstorage(t)
     return _primitive(T, S, C, d, budget)
 end
@@ -1764,9 +1860,17 @@ function _dictview(
     d::AC.ArrayData,
     ctx::_ViewContext,
 ) where {T}
-    pool = _dictpool(ctx, AC.dictvaluefield(f, t), d.dictionary::AC.ArrayData)
+    vf = _poolfield(f, t)
+    dict = d.dictionary::AC.ArrayData
+    pool = _dictpool(ctx, vf, dict, T)
     R = AC.juliatype(t.indextype)
     indices = _primitive(Missing <: T ? Union{Missing,R} : R, R, Nothing, d, ctx.budget)
+    live = _livemask(vf, dict, ctx)
+    if live !== nothing && !all(live)
+        # Only a labelled pool with unused levels takes this path. The pool
+        # and index types are both known only at run time.
+        pool, indices = _uninferred(_compactlevels, pool, indices, live, ctx.budget)
+    end
     return DictEncoded{T,R,typeof(pool),typeof(indices)}(indices, pool, t.ordered)
 end
 
@@ -1796,6 +1900,13 @@ function _viewcolumn(
     T::Type=_vieweltype(f, datas, ctx);
     source::Bool=true,
 )
+    ctx.uniontypes === nothing && (ctx = _withuniontypes(ctx, f, datas))
+    if length(datas) == 1
+        d = only(datas)
+        live = _livemask(f, d, ctx)
+        live !== nothing && !any(live) && return T[]
+        _labelled(f, ctx) && return _labelledcolumn(f, d, ctx)
+    end
     t = f.type
     t isa AC.NullType && return fill(missing, sum(d -> Int(d.len), datas; init=0))
     if _isstringlayout(t)
@@ -1985,7 +2096,7 @@ _childdatas(datas, k::Int) = AC.ArrayData[d.children[k] for d in datas]
 function _rowtype(f::AC.Field, ctx::_ViewContext, datas)
     t = f.type
     if t isa AC.StructType
-        names = Tuple(Symbol(c.name) for c in f.children)
+        names = Tuple(_fieldsymbol(c.name) for c in f.children)
         types =
             (_vieweltype(c, _childdatas(datas, k), ctx) for (k, c) in enumerate(f.children))
         return NamedTuple{names,Tuple{types...}}
@@ -2001,6 +2112,10 @@ function _rowtype(f::AC.Field, ctx::_ViewContext, datas)
         return MapValue{K,V}
     end
     E = _vieweltype(f.children[1], _childdatas(datas, 1), ctx)
+    E === UInt8 &&
+        ctx.labels !== nothing &&
+        f in ctx.labels.bytelists &&
+        return ListValue{Union{Missing,UInt8}}
     # A tuple of a non-concrete `E` (nullable values) is an abstract type:
     # every row would be boxed, with up to 2^N runtime types.
     t isa AC.FixedSizeListType &&
@@ -2071,6 +2186,16 @@ function Base.getindex(r::MapValue{K,V}, key) where {K,V}
     j = _mapentry(r, key)
     j === nothing && throw(KeyError(key))
     return _childvalue(V, r.values, j)
+end
+# A dictionary's `==` looks up each entry's key, which finds one of repeated ones.
+Base.:(==)(a::MapValue, b::MapValue) = _mapsequal(==, a, b)
+Base.isequal(a::MapValue, b::MapValue) = _mapsequal(isequal, a, b)
+function _mapsequal(eq::F, a::MapValue, b::MapValue) where {F}
+    a.len == b.len || return false
+    allunique(keys(a)) &&
+        allunique(keys(b)) &&
+        return invoke(eq, Tuple{AbstractDict,AbstractDict}, a, b)
+    return eq(keys(a), keys(b)) & eq(values(a), values(b))
 end
 Base.keys(r::MapValue{K}) where {K} = ListValue{K}(r.keys, r.offset, r.len)
 Base.values(r::MapValue{K,V}) where {K,V} = ListValue{V}(r.values, r.offset, r.len)
@@ -2179,12 +2304,25 @@ _needsowned(c::AbstractVector{T}) where {T} =
 
 _ownedvalue(x) = x
 _ownedvalue(x::ListValue) = _copyrows(eltype(x), x)
+_ownedvalue(x::ListValue{Any}) = Any[_ownedvalue(v) for v in x]
 # A `Dict`, as Arrow 2.x read maps: a repeated key keeps its last value, the
 # one the view's lookup finds.
 _ownedvalue(x::MapValue{K,V}) where {K,V} =
     Dict{_ownedtype(K),_ownedtype(V)}(_ownedvalue(k) => _ownedvalue(v) for (k, v) in x)
-_ownedvalue(x::Union{NamedTuple,Tuple}) = map(_ownedvalue, x)
-_ownedvalue(x::Pair) = _ownedvalue(first(x)) => _ownedvalue(last(x))
+_ownedvalue(x::Tuple) = map(_ownedvalue, x)
+# Struct and pair types name their field types, so a row keeps the declared
+# ones: a union column holds rows of its branches' types only. An abstract
+# container in a field can change type (see `_copyrows`).
+function _ownedvalue(x::NamedTuple{N,T}) where {N,T}
+    R = _ownedtype(T)
+    fields = map(_ownedvalue, values(x))
+    return fields isa R ? NamedTuple{N,R}(fields) : NamedTuple{N}(fields)
+end
+function _ownedvalue(x::Pair{K,V}) where {K,V}
+    R = _ownedtype(Pair{K,V})
+    k, v = _ownedvalue(first(x)), _ownedvalue(last(x))
+    return k isa fieldtype(R, 1) && v isa fieldtype(R, 2) ? R(k, v) : k => v
+end
 _ownedvalue(x::AbstractVector) = _needsowned(x) ? _copyrows(eltype(x), x) : x
 _ownedvalue(x::AbstractDict) = _hasborrowed(x) ? Dict(_ownedvalue(p) for p in x) : x
 
@@ -2192,7 +2330,7 @@ function _copyrows(::Type{T}, v) where {T}
     R = _ownedtype(T)
     # An abstract container may change its element type when a hidden view
     # becomes a vector. Let map infer or widen it from the converted values.
-    R === T && _mayborrow(T) && !isempty(v) && return map(_ownedvalue, v)
+    R === T && _mayborrow(T) && !isempty(v) && return _uninferred(map, _ownedvalue, v)
     out = Vector{R}(undef, length(v))
     for (i, x) in enumerate(v)
         out[i] = _ownedvalue(x)
@@ -2201,7 +2339,42 @@ function _copyrows(::Type{T}, v) where {T}
 end
 Base.copy(v::ArrowVector{T}) where {T} = _copyrows(T, v)
 Base.copy(c::ChainedVector{T,<:ArrowVector}) where {T} =
-    _ownedtype(T) === T ? invoke(copy, Tuple{ChainedVector}, c) : _copyrows(T, c)
+    _needsowned(c) ? _copyrows(T, c) : invoke(copy, Tuple{ChainedVector}, c)
+
+# A labelled column's rows that are built once and stored in a `Vector`: the
+# values of a union or dictionary column, or the rows a filter or window keeps.
+# Nested rows among them view their children, so the column copies as other
+# columns do.
+struct RowVector{T} <: ArrowVector{T}
+    rows::Vector{T}
+end
+Base.size(v::RowVector) = size(v.rows)
+Base.@propagate_inbounds Base.getindex(v::RowVector, i::Int) = v.rows[i]
+
+_rowcolumn(col) = col
+_rowcolumn(col, keepspool::Bool, budget) =
+    _rowcolumn(keepspool ? col : _withoutpool(col, budget))
+
+_withoutpool(col, budget) = col
+_withoutpool(col::ChainedVector{T,<:DictEncoded}, budget) where {T} =
+    ChainedVector([_withoutpool(v, budget) for v in col.arrays])
+function _withoutpool(col::DictEncoded{T}, budget) where {T}
+    _chargevector!(budget, T, length(col), "dictionary rows")
+    return T[_detached(v) for v in col]
+end
+_detached(x) = x
+_detached(x::Union{DataStrings.DataString,DataStrings.DataBytes}) = _ownedpoolvalue(x)
+
+_rowcolumn(col::Vector{T}) where {T} = _needsowned(col) ? RowVector{T}(col) : col
+_rowcolumn(col::ChainedVector{T,Vector{T}}) where {T} =
+    _needsowned(col) ? ChainedVector(RowVector{T}[RowVector{T}(v) for v in col.arrays]) :
+    col
+# Chunks of several column types.
+_rowcolumn(col::ChainedVector{T,AbstractVector{T}}) where {T} =
+    _needsowned(col) ?
+    ChainedVector(
+        ArrowVector{T}[v isa ArrowVector ? v : RowVector{T}(v) for v in col.arrays],
+    ) : col
 
 # A single-argument concatenation copies the slots without requiring each
 # read-only chunk to copy into its own type or converting nested row views.
@@ -2217,7 +2390,9 @@ function _childcolumn(
     ctx::_ViewContext,
     @nospecialize(E::Type)
 )
-    col = _viewcolumn(f, AC.ArrayData[d], ctx, E; source=false)
+    datas = AC.ArrayData[d]
+    T = E === Any ? _vieweltype(f, datas, ctx) : E
+    col = _viewcolumn(f, datas, ctx, T; source=false)
     return _storedas(_columntype(E), col, ctx.budget)
 end
 _storedas(::Type{C}, col, budget) where {C} = col isa C ? col : _storeas(C, col, budget)
@@ -2259,21 +2434,28 @@ end
 
 # Converted list, map, and struct values (run-end encoded or dictionary
 # children) gather their rows into a column of their own.
+# An encoding may repeat one long row many times. Count the expansion
+# before allocating or copying any of its child values.
+function _expandedoffsets(col, budget)
+    n = length(col)
+    _chargeexact!(budget, Int, n + 1, "nested offsets")
+    offsets = zeros(Int, n + 1)
+    validity = UInt8[]
+    for (i, row) in enumerate(col)
+        row === missing && (validity = _setnull(validity, i, n, budget))
+        offsets[i + 1] = AC.checked_add(offsets[i], row === missing ? 0 : length(row))
+    end
+    return offsets, validity
+end
+
 function _storeas(::Type{ListVector{T}}, col, budget) where {T}
     E = eltype(Base.nonmissingtype(T))
-    n = length(col)
-    _chargeexact!(budget, Int, n + 1, "list offsets")
-    offsets = zeros(Int, n + 1)
-    values, validity = E[], UInt8[]
+    offsets, validity = _expandedoffsets(col, budget)
+    _chargeexact!(budget, E, offsets[end], "nested child values")
+    values = Vector{E}(undef, offsets[end])
     for (i, row) in enumerate(col)
-        if row === missing
-            validity = _setnull(validity, i, n, budget)
-        else
-            append!(values, row)
-        end
-        offsets[i + 1] = length(values)
+        row === missing || copyto!(values, offsets[i] + 1, row, 1, length(row))
     end
-    _chargeexact!(budget, E, length(values), "nested child values")
     return ListVector{T}(
         offsets,
         _storedas(_columntype(E), values, budget),
@@ -2284,26 +2466,21 @@ function _storeas(::Type{ListVector{T}}, col, budget) where {T}
 end
 function _storeas(::Type{MapVector{T}}, col, budget) where {T}
     K, V = fieldtypes(eltype(Base.nonmissingtype(T)))
-    n = length(col)
-    _chargeexact!(budget, Int, n + 1, "map offsets")
-    offsets = zeros(Int, n + 1)
-    keys, values, validity = K[], V[], UInt8[]
-    for (i, row) in enumerate(col)
-        if row === missing
-            validity = _setnull(validity, i, n, budget)
-        else
-            for (k, v) in row
-                push!(keys, k)
-                push!(values, v)
-            end
+    offsets, validity = _expandedoffsets(col, budget)
+    _chargeexact!(budget, K, offsets[end], "nested map keys")
+    _chargeexact!(budget, V, offsets[end], "nested map values")
+    keys, values = Vector{K}(undef, offsets[end]), Vector{V}(undef, offsets[end])
+    j = 0
+    for row in col
+        row === missing && continue
+        for (k, v) in row
+            j += 1
+            keys[j], values[j] = k, v
         end
-        offsets[i + 1] = length(keys)
     end
-    _chargeexact!(budget, Pair{K,V}, length(keys), "nested child values")
-    keys = _storedas(_columntype(K), keys, budget)
     return MapVector{T}(
         offsets,
-        keys,
+        _storedas(_columntype(K), keys, budget),
         _storedas(_columntype(V), values, budget),
         validity,
         0,
@@ -2320,6 +2497,7 @@ function _storeas(::Type{StructVector{T}}, col, budget) where {T}
     # A null row's field slots are never read; they repeat a valid row's
     # values (none when every row is null).
     k = findfirst(!ismissing, col)
+    _chargeexact!(budget, R, k === nothing ? 0 : n, "nested struct rows")
     rows = k === nothing ? R[] : R[row === missing ? col[k] : row for row in col]
     _chargevector!(budget, AbstractVector, fieldcount(R), "struct children")
     children = Vector{AbstractVector}(undef, fieldcount(R))
@@ -2389,6 +2567,13 @@ function _nestedbatch(
         for (k, c) in enumerate(f.children)
             children[k] = _childcolumn(c, d.children[k], ctx, fieldtype(R, k))
         end
+        # If no child slot was reached, even physically present rows outside
+        # the parent's selection must stay hidden from copies and rewrites.
+        if d.len > 0 && any(isempty, children)
+            Missing <: T || throw(ValidationError("struct $(f.name) has no child values"))
+            _chargeexact!(budget, UInt8, cld(d.len, 8), "null struct validity")
+            validity, bitoffset = zeros(UInt8, cld(d.len, 8)), 0
+        end
         return StructVector{T}(children, Int(d.offset), Int(d.len), validity, bitoffset, d)
     end
     if t isa AC.MapType
@@ -2396,7 +2581,9 @@ function _nestedbatch(
         K, V = fieldtypes(eltype(R))
         keys = _childcolumn(entries.children[1], ed.children[1], ctx, K)
         vals = _childcolumn(entries.children[2], ed.children[2], ctx, V)
-        offsets = _listoffsets(d, Int(ed.offset), budget)
+        offsets =
+            isempty(keys) || isempty(vals) ? _emptyoffsets(d, budget) :
+            _listoffsets(d, Int(ed.offset), budget)
         return MapVector{T}(offsets, keys, vals, validity, bitoffset, d)
     end
     R <: Array && return _tensorrows(T, f, d, ctx, _tensorshape(f)::Tuple)
@@ -2405,13 +2592,29 @@ function _nestedbatch(
         # `NTuple{0,E}` is `Tuple{}`, whose rows read no child values.
         N = fieldcount(R)
         N == 0 && return _tuplerows(T, Val(0), nothing, d, budget)
-        child = _viewcolumn(f.children[1], AC.ArrayData[d.children[1]], ctx, E)
+        child = _childcolumn(f.children[1], d.children[1], ctx, E)
+        # A hidden tuple may have no initialized child slots at all.
+        if isempty(child) && d.len > 0
+            Missing <: T ||
+                throw(ValidationError("fixed-size list $(f.name) has no child values"))
+            _chargeexact!(budget, T, d.len, "null fixed-size list rows")
+            return Vector{T}(missing, Int(d.len))
+        end
         return _tuplerows(T, Val(N), child, d, budget)
     end
     values = _childcolumn(f.children[1], d.children[1], ctx, E)
-    t isa AC.ListViewType &&
-        return _listviewvector(T, d, values, validity, bitoffset, budget)
-    offsets = if t isa AC.FixedSizeListType
+    t isa AC.ListViewType && return _listviewvector(
+        T,
+        d,
+        values,
+        validity,
+        bitoffset,
+        budget,
+        _livemask(f, d, ctx),
+    )
+    offsets = if isempty(values)
+        _emptyoffsets(d, budget)
+    elseif t isa AC.FixedSizeListType
         w = t.listsize
         _chargeexact!(budget, Int, d.len + 1, "fixed-size list offsets")
         Int[(Int(d.offset) + i) * w for i = 0:(d.len)]
@@ -2419,6 +2622,11 @@ function _nestedbatch(
         _listoffsets(d, 0, budget)
     end
     return ListVector{T}(offsets, values, validity, bitoffset, d)
+end
+
+function _emptyoffsets(d, budget)
+    _chargeexact!(budget, Int, d.len + 1, "empty child offsets")
+    return zeros(Int, d.len + 1)
 end
 
 # A list view batch: rows may overlap or come in any order, so the child
@@ -2431,45 +2639,83 @@ function _listviewvector(
     validity,
     bitoffset,
     budget,
+    live,
 )
     n = Int64(d.len)
     _chargeexact!(budget, Int, n + 1, "list view offsets")
     offsets = zeros(Int, n + 1)
-    n == 0 &&
-        return ListVector{T}(offsets, _gathered(values, Int[]), validity, bitoffset, d)
-    wide = AC.layoutspec_of(d.type).offsetwidth == 8
-    starts, sizes = GC.@preserve d (
-        wide ?
-        (
-            Int.(_wrapbuffer(Int64, AC.rolebuffer(d, AC.ELEMENT_OFFSETS), d.offset, n)),
-            Int.(_wrapbuffer(Int64, AC.rolebuffer(d, AC.SIZES), d.offset, n)),
-        ) :
-        (
-            Int.(_wrapbuffer(Int32, AC.rolebuffer(d, AC.ELEMENT_OFFSETS), d.offset, n)),
-            Int.(_wrapbuffer(Int32, AC.rolebuffer(d, AC.SIZES), d.offset, n)),
-        )
+    n == 0 && return ListVector{T}(
+        offsets,
+        _gathered(values, Int[], budget),
+        validity,
+        bitoffset,
+        d,
     )
-    for i = 1:n
-        len = _isnullslot(validity, bitoffset, i) ? 0 : sizes[i]
-        offsets[i + 1] = offsets[i] + len
+    wide = AC.layoutspec_of(d.type).offsetwidth == 8
+    O = wide ? Int64 : Int32
+    starts = _wrapbuffer(O, AC.rolebuffer(d, AC.ELEMENT_OFFSETS), d.offset, n, budget)
+    sizes = _wrapbuffer(O, AC.rolebuffer(d, AC.SIZES), d.offset, n, budget)
+    return GC.@preserve d _gatherlist(
+        T,
+        d,
+        values,
+        validity,
+        bitoffset,
+        offsets,
+        starts,
+        sizes,
+        live,
+        budget,
+    )
+end
+
+function _gatherlist(
+    ::Type{T},
+    d,
+    values,
+    validity,
+    bitoffset,
+    offsets,
+    starts,
+    sizes,
+    live,
+    budget,
+) where {T}
+    for i in eachindex(sizes)
+        hidden = (live !== nothing && !live[i]) || _isnullslot(validity, bitoffset, i)
+        offsets[i + 1] = AC.checked_add(offsets[i], hidden ? 0 : Int(sizes[i]))
     end
     _chargeexact!(budget, Int, offsets[end], "list view value index")
     take = Vector{Int}(undef, offsets[end])
-    for i = 1:n
+    for i in eachindex(starts)
         for k = 1:(offsets[i + 1] - offsets[i])
-            take[offsets[i] + k] = starts[i] + k
+            take[offsets[i] + k] = Int(starts[i]) + k
         end
     end
-    return ListVector{T}(offsets, _gathered(values, take), validity, bitoffset, d)
+    return ListVector{T}(offsets, _gathered(values, take, budget), validity, bitoffset, d)
 end
 
-_gathered(values::Vector, take) = values[take]
-_gathered(v::Primitive{T,S,Nothing}, take) where {T,S} =
-    _storeas(typeof(v), view(v, take), nothing)
-_gathered(v::DataStrings.StringVector{E}, take) where {E} =
-    DataStrings.StringVector{E}(v.payloads[take], v.buffers, Val(:trusted))
-_gathered(v::DataStrings.BytesVector{E}, take) where {E} =
-    DataStrings.BytesVector{E}(v.payloads[take], v.buffers, Val(:trusted))
+function _gathered(values::Vector{T}, take, budget) where {T}
+    _chargeexact!(budget, T, length(take), "list view values")
+    return values[take]
+end
+_gathered(v::Primitive{T,S,Nothing}, take, budget) where {T,S} =
+    _storeas(typeof(v), view(v, take), budget)
+# A label's Julia type can be a named tuple, list, or map.
+_gathered(v::AbstractVector{T}, take, budget) where {T} =
+    _storeas(_columntype(T), view(v, take), budget)
+_gathered(v::DataStrings.StringVector{E}, take, budget) where {E} =
+    DataStrings.StringVector{E}(
+        _gathered(v.payloads, take, budget),
+        v.buffers,
+        Val(:trusted),
+    )
+_gathered(v::DataStrings.BytesVector{E}, take, budget) where {E} =
+    DataStrings.BytesVector{E}(
+        _gathered(v.payloads, take, budget),
+        v.buffers,
+        Val(:trusted),
+    )
 
 function _tuplerows(::Type{T}, ::Val{N}, child, d::AC.ArrayData, budget) where {T,N}
     n = Int(d.len)
@@ -2492,17 +2738,50 @@ _pickchild(cols::Tuple, k::Int, j::Int) =
     k == 1 ? first(cols)[j] : _pickchild(Base.tail(cols), k - 1, j)
 _pickchild(::Tuple{}, ::Int, ::Int) = throw(ValidationError("union child out of range"))
 
+# Union rows do not say which child type each came from, so a column that holds
+# unions keeps its children's types, over all its batches (`ctx.uniontypes`).
+function _withuniontypes(ctx::_ViewContext, f::AC.Field, datas)
+    _holdsunion(f) || return ctx
+    types = IdDict{AC.Field,Type}()
+    _uniontypes!(types, f, datas, ctx)
+    return _ViewContext(
+        ctx.stringtype,
+        ctx.budget,
+        ctx.pools,
+        ctx.poolslock,
+        ctx.labels,
+        types,
+    )
+end
+_holdsunion(f::AC.Field) =
+    f.type isa AC.UnionType ||
+    any(_holdsunion, f.children) ||
+    f.type isa AC.DictionaryType && f.type.valuetype isa AC.UnionType
+function _uniontypes!(types, f::AC.Field, datas, ctx)
+    _labelled(f, ctx) && return
+    t = f.type
+    if t isa AC.DictionaryType
+        dicts = AC.ArrayData[d.dictionary for d in datas]
+        return _uniontypes!(types, _poolfield(f, t), dicts, ctx)
+    end
+    for (k, c) in enumerate(f.children)
+        children = _childdatas(datas, k)
+        t isa AC.UnionType && (types[c] = _vieweltype(c, children, ctx))
+        _uniontypes!(types, c, children, ctx)
+    end
+end
+function _uniontype(c::AC.Field, d::AC.ArrayData, ctx::_ViewContext)
+    T = ctx.uniontypes === nothing ? nothing : get(ctx.uniontypes, c, nothing)
+    return T === nothing ? _vieweltype(c, AC.ArrayData[d], ctx) : T
+end
+
 function _unionrows(@nospecialize(T::Type), f::AC.Field, d::AC.ArrayData, ctx::_ViewContext)
     t = f.type::AC.UnionType
     budget = ctx.budget
     cols = Tuple(
         Any[
-            _viewcolumn(
-                c,
-                AC.ArrayData[d.children[k]],
-                ctx,
-                _vieweltype(c, AC.ArrayData[d.children[k]], ctx),
-            ) for (k, c) in enumerate(f.children)
+            _childcolumn(c, d.children[k], ctx, _uniontype(c, d.children[k], ctx)) for
+            (k, c) in enumerate(f.children)
         ],
     )
     n = Int(d.len)
@@ -2514,7 +2793,8 @@ function _unionrows(@nospecialize(T::Type), f::AC.Field, d::AC.ArrayData, ctx::_
         dense ?
         _wrapbuffer(Int32, AC.rolebuffer(d, AC.ELEMENT_OFFSETS), d.offset, n, budget) :
         Int32[]
-    GC.@preserve ids offsets d _fillunion!(
+    GC.@preserve ids offsets d _uninferred(
+        _fillunion!,
         out,
         cols,
         ids,
@@ -2522,18 +2802,552 @@ function _unionrows(@nospecialize(T::Type), f::AC.Field, d::AC.ArrayData, ctx::_
         t.typeids,
         dense,
         Int(d.offset),
+        _livemask(f, d, ctx),
     )
     return out
 end
 
 # Specialized on the children's column types (a function barrier).
-function _fillunion!(out, cols::Tuple, ids, offsets, typeids, dense::Bool, base::Int)
-    for i in eachindex(out)
+function _fillunion!(out, cols::Tuple, ids, offsets, typeids, dense::Bool, base::Int, live)
+    firstrow = live === nothing ? 1 : findfirst(live)
+    for row in eachindex(out)
+        i = live === nothing || live[row] ? row : firstrow
         k = findfirst(==(ids[i]), typeids)
         k === nothing &&
             throw(ValidationError("union type id $(ids[i]) not in declared domain"))
         j = dense ? Int(offsets[i]) + 1 : base + i
-        out[i] = _pickchild(cols, k, j)
+        out[row] = _pickchild(cols, k, j)
+    end
+    return out
+end
+
+# --- labelled children ------------------------------------------------------------
+#
+# A field below the top level whose ArrowTypes.jl label maps to a Julia type is
+# converted as a column of its own, and its parents then build the same typed
+# rows around it as around any other child. The conversion runs first, for the
+# whole column, because its hooks may see only values that some row holds, and
+# because the row types depend on what it returns.
+
+# IPC stores a dictionary value's label on its index field. C data can
+# instead give the values their own field metadata. An unlabelled pool has
+# the same type from both.
+_poolfield(f, t) =
+    _arrowtypesextension(f) === nothing ? AC.dictvaluefield(f, t) :
+    _arrowtypesdictvaluefield(f, t; retainmetadata=true, nullable=false)
+
+_labelled(::AC.Field, ::Nothing) = false
+_labelled(f::AC.Field, ctx::_ViewContext) = _labeltarget(f, ctx) !== nothing
+function _labeltarget(f::AC.Field, ctx::_ViewContext)
+    labels = ctx.labels
+    (
+        labels === nothing ||
+        _arrowtypesextension(f) === nothing ||
+        (f.type isa AC.DictionaryType && f.type.values === nothing)
+    ) && return nothing
+    return @lock labels.lock _arrowtypestarget(labels.arrowtypes, f)[2]
+end
+
+function _livemask(f, d, ctx)
+    labels = ctx.labels
+    (labels === nothing || isempty(labels.slots)) && return nothing
+    slot = get(labels.slots, (f, d), nothing)
+    return slot === nothing ? nothing : slot.live
+end
+
+_labelledcolumn(f, d, ctx) = ctx.labels.slots[(f, d)].column::AbstractVector
+
+function _labelledeltype(f::AC.Field, datas, ctx::_ViewContext)
+    labels = ctx.labels
+    T = @lock labels.lock _arrowtypespubliceltype(labels.arrowtypes, f)
+    any(d -> Missing <: _eltypeof(_labelledcolumn(f, d, ctx)), datas) || return T
+    return Union{Missing,T}
+end
+
+# Whether `f` is or holds times of day, which not all stored values are.
+# (A dictionary's pool is checked whole, as it is shared by batches.)
+_holdstime(f::AC.Field) =
+    f.type isa AC.TimeType || !(f.type isa AC.DictionaryType) && any(_holdstime, f.children)
+
+# Mark physical slots down to the first registered label. Below it the
+# storage belongs to its hook, but Symbol values still need preflighting.
+# Nested times are marked too, for `_checktimes`.
+function _planlabels!(
+    ctx,
+    f::AC.Field,
+    d::AC.ArrayData,
+    live,
+    new;
+    convert=true,
+    nested=false,
+)
+    nested || _hasarrowtypesextension(f) || return
+    nested || _markbytelists!(ctx.labels.bytelists, f, false)
+    t = f.type
+    if convert
+        slots = ctx.labels.slots
+        key = (f, d)
+        slot = get(slots, key, nothing)
+        if slot === nothing
+            isempty(slots) &&
+                _chargeemptydict!(ctx.budget, typeof(key), _LabelSlots, "labelled columns")
+            _chargedictentry!(ctx.budget, typeof(key), _LabelSlots, "labelled columns")
+            slots[key] = _LabelSlots(live, nothing)
+        else
+            slot.live === nothing && return
+            slot.live = live === nothing ? nothing : (slot.live .|= live)
+        end
+    end
+    target = _labeltarget(f, ctx)
+    if target === Symbol
+        arrowtypes = ctx.labels.arrowtypes
+        _arrowtypesutf8storage(arrowtypes, f) ||
+            throw(ValidationError("field $(f.name) has non-string Symbol storage"))
+        stored = _viewcolumn(f, [d], _ViewContext(String, ctx.budget))
+        # `stored`'s type is known at run time; see `_uninferred`.
+        _uninferred(_checknewsymbols, arrowtypes, f, stored; nested, new, live)
+        return nothing
+    end
+    target === nothing || (convert = false)
+    if t isa AC.DictionaryType
+        dict = d.dictionary::AC.ArrayData
+        # Even when C data labels the index field, its children belong to
+        # the pool. Keep all levels at the top level. A nested dictionary
+        # can hold placeholders for null rows.
+        codes = nested ? _livecodes(t, d, live, ctx.budget) : nothing
+        return _planlabels!(ctx, _poolfield(f, t), dict, codes, new; convert, nested)
+    end
+    for (k, c) in enumerate(f.children)
+        # `_checktimes` and `_viewnulls` skip the slots that no row holds.
+        _hasarrowtypesextension(c) ||
+            _holdstime(c) ||
+            _undeclarednulls(c, d.children[k]) ||
+            continue
+        t isa AC.RunEndEncodedType && k == 1 && continue
+        mask = _livechild(t, d, k, live, ctx.budget)
+        if t isa AC.MapType
+            entries = d.children[k]
+            if AC.nullcount(entries) > 0
+                for i = 1:entries.len
+                    (mask === nothing || mask[i]) &&
+                        !AC.isvalid_at(entries, i) &&
+                        throw(ValidationError("map $(f.name) contains a null entry"))
+                end
+            end
+            # Rows hold the keys and values, whatever the entries' own label.
+            c = _withoutownextension(c)
+        end
+        _planlabels!(ctx, c, d.children[k], mask, new; convert, nested=true)
+    end
+end
+
+function _markbytelists!(marked, f::AC.Field, inunion::Bool)
+    t = f.type
+    inunion |= t isa AC.UnionType || t isa AC.DictionaryType && t.valuetype isa AC.UnionType
+    inunion &&
+        t isa Union{AC.ListType,AC.ListViewType,AC.FixedSizeListType} &&
+        f.children[1].type == AC.IntType(8, false) &&
+        !f.children[1].nullable &&
+        push!(marked, f)
+    foreach(c -> _markbytelists!(marked, c, inunion), f.children)
+end
+
+# Whether `d` or data below it holds nulls that its field does not declare.
+# Dictionaries do not count: columns that show different levels share a pool.
+_undeclarednulls(f::AC.Field, d::AC.ArrayData) =
+    !(f.type isa AC.DictionaryType) && (
+        !f.nullable && AC.nullcount(d) > 0 ||
+        any(k -> _undeclarednulls(f.children[k], d.children[k]), eachindex(f.children))
+    )
+
+function _convertlabels!(ctx)
+    labels = ctx.labels
+    @lock labels.lock for ((f, d), slot) in labels.slots
+        slot.column === nothing || continue  # a filter already used this column
+        _labelled(f, ctx) || continue
+        slot.column = _convertlabel(f, d, slot.live, labels.arrowtypes)
+    end
+    return nothing
+end
+
+# Hidden slots repeat a live value. When there is none, keep an empty
+# child (as for a stored all-null StructVector), never uninitialized slots.
+function _convertlabel(f, d, live, arrowtypes)
+    budget = arrowtypes.budget
+    n = Int(d.len)
+    if live === nothing || all(live)
+        rows = 1:n
+    else
+        _chargeexact!(budget, Int, count(live), "live labelled slots")
+        rows = findall(live)
+        isempty(rows) && return _arrowtypespubliceltype(arrowtypes, f)[]
+    end
+    values = if _lifts(f, arrowtypes)
+        _liftcolumn(f, d, rows, arrowtypes)
+    else
+        col = if rows isa AbstractRange
+            _batchcolumn(f, d, arrowtypes)
+        else
+            plan = _arrowtypesrouteplan!(arrowtypes)
+            _chargevector!(budget, Any, length(rows), "live storage values")
+            Any[_arrowtypesroutedvalue(f, d, Int64(i), plan, false, budget) for i in rows]
+        end
+        _arrowtypescolumn(f, col, arrowtypes; nested=true)
+    end
+    length(rows) == n && return values
+    return _uninferred(_scattered, values, rows, n, budget)
+end
+
+function _scattered(values::AbstractVector{T}, slots, n::Int, budget) where {T}
+    _chargeexact!(budget, T, n, "labelled values")
+    out = fill!(Vector{T}(undef, n), first(values))
+    out[slots] = values
+    return out
+end
+
+function _livecodes(t, d, live, budget)
+    R = AC.juliatype(t.indextype)
+    indices = _primitive(Union{Missing,R}, R, Nothing, d, budget)
+    return _markcodes(indices, live, Int(d.dictionary.len), budget)
+end
+
+function _markcodes(indices, live, n, budget)
+    out = _livememory(n, budget)
+    for i in eachindex(indices)
+        live === nothing || live[i] || continue
+        code = indices[i]
+        code === missing || (out[Int(code) + 1] = true)
+    end
+    return all(out) ? nothing : out
+end
+
+# Unused levels of a labelled dictionary below the top level were not converted.
+# Keep the used ones in dictionary order and remap codes, including valid
+# references to nulls.
+function _compactlevels(
+    pool::AbstractVector{T},
+    indices::AbstractVector{I},
+    live,
+    budget,
+) where {T,I}
+    n = count(live)
+    _chargeexact!(budget, T, n, "used dictionary levels")
+    _chargeexact!(budget, Int, length(live), "dictionary level positions")
+    _chargeexact!(budget, I, length(indices), "dictionary codes")
+    levels = Vector{T}(undef, n)
+    positions = zeros(Int, length(live))
+    j = 0
+    for i in eachindex(live)
+        live[i] || continue
+        positions[i] = j
+        levels[j += 1] = pool[i]
+    end
+    codes = Vector{I}(undef, length(indices))
+    for i in eachindex(indices)
+        code = indices[i]
+        codes[i] = code === missing || n == 0 ? missing : positions[Int(code) + 1]
+    end
+    return levels, codes
+end
+
+# --- lifted columns ---------------------------------------------------------------
+#
+# A labelled column of fixed-width values, of `Symbol`s, or of structs of such
+# columns is converted column by column: its storage is read as typed columns, and
+# one loop compiled for them calls the label's hook. Other layouts convert row by
+# row (`_arrowtypescolumn`), which boxes every value on its way to the hook.
+
+const _MAX_LIFTED_CHILDREN = 32
+
+# Whether `_liftcolumn` converts labelled field `f`.
+_lifts(f::AC.Field, arrowtypes::_ArrowTypesContext) =
+    _arrowtypestarget(arrowtypes, f)[2] !== nothing && _liftablefield(f, arrowtypes)
+
+function _liftablefield(f::AC.Field, arrowtypes::_ArrowTypesContext, depth=0)
+    depth > _MAX_ROW_DEPTH && return false
+    haslabel, target, storage = _arrowtypestarget(arrowtypes, f)
+    haslabel && !_liftabletarget(target) && return false
+    if f.type isa AC.StructType
+        haslabel || (storage = _liftedrowtype(f, arrowtypes))
+        return storage isa DataType &&
+               storage <: NamedTuple &&
+               1 <= length(f.children) <= _MAX_LIFTED_CHILDREN &&
+               all(c -> _liftablefield(c, arrowtypes, depth + 1), f.children)
+    end
+    f.type isa AC.NullType && return !haslabel
+    isempty(f.children) || return false
+    f.type isa AC.IntervalType && return f.type.unit == AC.YEAR_MONTH
+    # A string hook other than `Symbol`'s allocates what it likes per value.
+    _isstringlayout(f.type) &&
+        return (!haslabel || target === Symbol) && _arrowtypesutf8storage(arrowtypes, f)
+    return f.type isa Union{
+        AC.IntType,
+        AC.FloatType,
+        AC.BoolType,
+        AC.DateType,
+        AC.TimeType,
+        AC.TimestampType,
+        AC.DurationType,
+        AC.FixedSizeBinaryType,
+    }
+end
+
+# A concrete type, or a tuple type that is abstract only because some of its
+# values can be missing.
+_liftabletarget(@nospecialize(T)) =
+    T isa DataType && (
+        isconcretetype(T) || (
+            T <: Tuple && all(T.parameters) do P
+                P === Missing || (P isa Type && isconcretetype(Base.nonmissingtype(P)))
+            end
+        )
+    )
+
+_liftedrowtype(f::AC.Field, arrowtypes) =
+    Base.nonmissingtype(_arrowtypeslogicaleltype(arrowtypes, f))
+
+"Rows `rows` of column `d` of field `f` as the values its label's hooks return."
+function _liftcolumn(f::AC.Field, d::AC.ArrayData, rows, arrowtypes)
+    f.type isa AC.NullType && return fill(missing, length(rows))
+    f.type isa AC.StructType || return _liftleaves(f, d, rows, arrowtypes)
+    budget = arrowtypes.budget
+    validity, bitoffset = _validitybits(d)
+    present = rows
+    if !isempty(validity)
+        _chargeexact!(budget, Int, length(rows), "present struct rows")
+        present = Vector{Int}(undef, length(rows))
+        n = 0
+        GC.@preserve d for i in rows
+            _isnullslot(validity, bitoffset, i) || (present[n += 1] = i)
+        end
+        resize!(present, n)
+    end
+    childrows = present
+    if d.offset != 0
+        childrows isa AbstractRange ||
+            _chargevector!(budget, Int, length(present), "struct child rows")
+        childrows = present .+ Int(d.offset)
+    end
+    cols = Tuple(
+        AbstractVector[
+            _liftcolumn(c, d.children[k], childrows, arrowtypes) for
+            (k, c) in enumerate(f.children)
+        ],
+    )
+    target = _arrowtypestarget(arrowtypes, f)[2]
+    T = target === nothing ? _liftedrowtype(f, arrowtypes) : target
+    names = Val(_arrowtypesstructnames(arrowtypes, f))
+    values = _uninferred(_liftstructs, T, names, cols, length(present), budget)
+    length(present) == length(rows) && return values
+    return _uninferred(_missingrows, values, present, rows, budget)
+end
+
+function _liftstructs(::Type{T}, names, cols::C, n::Int, budget) where {T,C<:Tuple}
+    return _liftvalues(T, n, budget) do i
+        return _liftstruct(T, names, map(c -> @inbounds(c[i]), cols))
+    end
+end
+_liftstruct(::Type{T}, names, x::Tuple) where {T<:Union{Tuple,NamedTuple}} =
+    x isa T ? x : T(x)
+_liftstruct(::Type{T}, names, x::Tuple) where {T} = _fromarrowstruct(T, names, x)
+
+function _liftleaves(f::AC.Field, d, rows, arrowtypes)
+    budget = arrowtypes.budget
+    target = _arrowtypestarget(arrowtypes, f)[2]
+    S = _arrowtypesprimitivebasetype(f)
+    # Hooks take year-month intervals as the stored Int32 month count.
+    stored = if f.type isa AC.IntervalType
+        T = f.nullable || AC.nullcount(d) > 0 ? Union{Missing,Int32} : Int32
+        _primitive(T, Int32, Nothing, d, budget)
+    elseif f.type isa AC.TimeType
+        # Only the selected rows must be times of day.
+        live = _livememory(Int(d.len), budget)
+        live[rows] .= true
+        _checktimes(f, f.type, d, budget, live)
+        T = f.nullable || AC.nullcount(d) > 0 ? Union{Missing,Dates.Time} : Dates.Time
+        _primitive(T, _fixedstorage(f.type)..., d, budget)
+    else
+        _viewcolumn(f, [d], _ViewContext(String, budget))
+    end
+    if target === nothing
+        # Unlabelled fields already have the hook's storage type, except
+        # timestamps. The struct loop can gather the selected rows directly.
+        f.type isa AC.TimestampType &&
+            return _uninferred(_lifthooks, _asstored, S, S, f.type, stored, rows, budget)
+        rows isa AbstractUnitRange && length(rows) == length(stored) && return stored
+        return view(stored, rows)
+    end
+    target === Symbol && return _uninferred(_liftsymbols, f, stored, rows, arrowtypes)
+    facade = _facadejuliatype(first(_arrowtypesextension(f)), S) === target
+    hook = facade ? _facadevalue : ArrowTypes.fromarrow
+    return _uninferred(_lifthooks, hook, target, S, f.type, stored, rows, budget)
+end
+
+_asstored(::Type, x) = x
+_lifthooks(hook::H, ::Type{T}, ::Type{S}, t, stored, rows, budget) where {H,T,S} =
+    _liftvalues(T, length(rows), budget) do i
+        x = stored[rows[i]]
+        return x === missing ? missing : hook(T, _leafstorage(S, t, x))
+    end
+_liftsymbols(f::AC.Field, stored, rows, arrowtypes) =
+    _liftvalues(Symbol, length(rows), arrowtypes.budget) do i
+        x = stored[rows[i]]
+        return x === missing ? missing : _liftsymbol!(arrowtypes, x, f.name)
+    end
+
+# A view column's value as the storage value ArrowTypes.jl hooks take.
+_leafstorage(::Type{S}, t, x::S) where {S} = x
+_leafstorage(::Type{S}, t::AC.TimestampType, x) where {S} =
+    _arrowtypesscalar(t, Int64(Dates.value(x)))::S
+
+"""
+`value(i)` for `i` in `1:n`, each called once, as a `Vector{T}`, or a
+`Vector{Union{Missing,T}}` when one of them is `missing`.
+"""
+function _liftvalues(value::F, ::Type{T}, n::Int, budget) where {F,T}
+    _chargevector!(budget, T, n, "lifted values")
+    object = _liftedobjectbytes(T)
+    object == 0 ||
+        budget === nothing ||
+        _charge!(budget, AC.checked_mul(Int64(n), object), "lifted values")
+    out = Vector{T}(undef, n)
+    done = _liftfrom!(out, value, 1)
+    done == n && return out
+    _chargevector!(budget, Union{Missing,T}, n, "lifted values")
+    wide = Vector{Union{Missing,T}}(missing, n)
+    copyto!(wide, 1, out, 1, done)
+    _liftfrom!(wide, value, done + 2)
+    return wide
+end
+
+# Bytes of the object behind each slot of a lifted `Vector{T}`: a mutable value,
+# or a tuple whose type is not concrete. Strings and Symbols exist already.
+function _liftedobjectbytes(::Type{T}) where {T}
+    T <: Union{String,Symbol} && return Int64(0)
+    ismutabletype(T) && return Int64(sizeof(T) + 32)
+    T <: Tuple && !isconcretetype(T) && return Int64(16 * fieldcount(T) + 32)
+    return Int64(0)
+end
+
+# Fills `out` from slot `i` on, up to the first `missing` it cannot hold. Returns
+# the number of slots filled.
+function _liftfrom!(out::Vector{T}, value::F, i::Int) where {T,F}
+    try
+        for j = i:length(out)
+            x = value(j)
+            !(Missing <: T) && x === missing && return j - 1
+            out[j] = x
+        end
+    catch err
+        err isa Union{MethodError,TypeError,InexactError,OverflowError,DomainError} ||
+            rethrow()
+        throw(ValidationError("invalid ArrowTypes storage for $T ($(nameof(typeof(err))))"))
+    end
+    return length(out)
+end
+
+function _missingrows(values::AbstractVector{T}, present, rows, budget) where {T}
+    _chargevector!(budget, Union{Missing,T}, length(rows), "lifted struct rows")
+    out = Vector{Union{Missing,T}}(missing, length(rows))
+    k = 0
+    for (i, row) in enumerate(rows)
+        k < length(present) && present[k + 1] == row || continue
+        out[i] = values[k += 1]
+    end
+    return out
+end
+
+"Whole column `datas` of labelled top-level field `f`, lifted as `_arrowtypescolumn` does."
+function _liftedcolumn(f::AC.Field, datas, arrowtypes::_ArrowTypesContext)
+    budget = arrowtypes.budget
+    parts = AbstractVector[_liftcolumn(f, d, 1:Int(d.len), arrowtypes) for d in datas]
+    values = _joinparts(parts, budget)
+    target = _arrowtypestarget(arrowtypes, f)[2]
+    nullable = _arrowtypeslogicalnullable(arrowtypes, f, target)
+    T = _withmissingtype(_eltypeof(values), nullable)
+    return _eltypeof(values) === T ? values : _typedvalues(T, values, budget)
+end
+
+# The slots of child `k` of nested data `d` that the rows `live` of `d` hold, or
+# `nothing` for all of them.
+function _livechild(t::AC.ArrowType, d::AC.ArrayData, k::Int, live, budget)
+    child = d.children[k]
+    n = Int(child.len)
+    t isa AC.UnionType && return _liveunion(t, d, k, live, budget)
+    if t isa AC.RunEndEncodedType
+        out = _livememory(n, budget)
+        if live === nothing
+            if d.len > 0
+                lo, hi = AC._ree_runindex(d, Int64(1)), AC._ree_runindex(d, d.len)
+                out[lo:hi] .= true
+            end
+        else
+            for i in eachindex(live)
+                live[i] && (out[AC._ree_runindex(d, Int64(i))] = true)
+            end
+        end
+        return all(out) ? nothing : out
+    end
+    validity, bitoffset = _validitybits(d)
+    whole = live === nothing && isempty(validity)
+    if t isa AC.StructType
+        whole && d.offset == 0 && d.len == n && return nothing
+        range = i -> (Int(d.offset) + i):(Int(d.offset) + i)
+    elseif t isa AC.FixedSizeListType
+        w = t.listsize
+        whole && d.offset == 0 && d.len * w == n && return nothing
+        range = i -> ((Int(d.offset) + i - 1) * w + 1):((Int(d.offset) + i) * w)
+    elseif t isa AC.ListViewType
+        range = i -> begin
+            offset, size = AC._listview_range(t, d, Int64(i))
+            (Int(offset) + 1):(Int(offset) + Int(size))
+        end
+    else
+        offsets = _listoffsets(d, 0, budget)
+        whole && offsets[1] == 0 && offsets[end] == n && return nothing
+        range = i -> (Int(offsets[i]) + 1):Int(offsets[i + 1])
+    end
+    return _markranges(range, d, n, live, validity, bitoffset, budget)
+end
+
+function _markranges(range::F, d, n, live, validity, bitoffset, budget) where {F}
+    out = _livememory(n, budget)
+    total = Int64(0)
+    GC.@preserve d for i = 1:Int(d.len)
+        (live === nothing || live[i]) && !_isnullslot(validity, bitoffset, i) || continue
+        span = range(i)
+        if d.type isa AC.ListViewType && budget !== nothing
+            # Overlapping spans can repeat a large child arbitrarily often.
+            total = AC.checked_add(total, Int64(length(span)))
+            total <= _remaining(budget) ÷ sizeof(Int) || throw(
+                AllocationLimitError(
+                    "list view index exceeds the reader allocation budget",
+                ),
+            )
+        end
+        out[span] .= true
+    end
+    return all(out) ? nothing : out
+end
+
+function _livememory(n, budget)
+    _chargeexact!(budget, UInt64, cld(n, 64), "live child slots")
+    return falses(n)
+end
+
+function _liveunion(t::AC.UnionType, d::AC.ArrayData, k::Int, live, budget)
+    n = Int(d.len)
+    ids = _wrapbuffer(Int8, AC.rolebuffer(d, AC.TYPE_IDS), d.offset, n, budget)
+    dense = t.mode == AC.DenseMode
+    offsets =
+        dense ?
+        _wrapbuffer(Int32, AC.rolebuffer(d, AC.ELEMENT_OFFSETS), d.offset, n, budget) :
+        Int32[]
+    len = Int(d.children[k].len)
+    out = _livememory(len, budget)
+    GC.@preserve d for i = 1:n
+        (live === nothing || live[i]) && ids[i] == t.typeids[k] || continue
+        out[dense ? Int(offsets[i]) + 1 : Int(d.offset) + i] = true
     end
     return out
 end
@@ -2614,6 +3428,10 @@ function _tensornulls(child::AC.Field, d::AC.ArrayData, w::Int)
     rows, rowoff = _validitybits(d)
     elems, elemoff = _validitybits(c)
     isempty(elems) && return true  # dictionary or run-end values with nulls
+    # A valid index can select a null dictionary value.
+    child.type isa AC.DictionaryType &&
+        _viewnulls(_poolfield(child, child.type), c.dictionary) &&
+        return true
     GC.@preserve d for i = 1:Int(d.len)
         _isnullslot(rows, rowoff, i) && continue
         base = (Int(d.offset) + i - 1) * w
@@ -2625,8 +3443,9 @@ end
 function _tensorrows(@nospecialize(T::Type), f::AC.Field, d::AC.ArrayData, ctx, shapeperm)
     shape, perm = shapeperm
     R = Base.nonmissingtype(T)
-    child = _viewcolumn(f.children[1], AC.ArrayData[d.children[1]], ctx, eltype(R))
-    return _uninferred(_tensorrows, T, R, child, d, ctx.budget, shape, perm)
+    child = _childcolumn(f.children[1], d.children[1], ctx, eltype(R))
+    live = _livemask(f, d, ctx)
+    return _uninferred(_tensorrows, T, R, child, d, ctx.budget, shape, perm, live)
 end
 
 function _tensorrows(
@@ -2637,6 +3456,7 @@ function _tensorrows(
     budget,
     shape,
     perm,
+    live,
 ) where {T,R}
     n = Int(d.len)
     w = prod(shape; init=1)
@@ -2647,6 +3467,11 @@ function _tensorrows(
     for i = 1:n
         if Missing <: T && _isnullslot(validity, bitoffset, i)
             out[i] = missing
+            continue
+        end
+        if live !== nothing && !live[i]
+            # No row holds this slot, whose elements may not have been read.
+            out[i] = R(undef, ntuple(_ -> 0, ndims(R)))
             continue
         end
         base = (Int(d.offset) + i - 1) * w

@@ -22,6 +22,7 @@ module NestedWritesTests
 using Test
 using Arrow
 using Dates
+import Durations
 using Tables
 
 const AC = Arrow.AC
@@ -277,11 +278,17 @@ end
     @test isequal(collect(back.l), [[1, 2], missing, Int[]])
 end
 
-@testset "a retained struct does not accept a period's internal fields" begin
+@testset "a retained struct does not accept a type's internal fields" begin
     rows = [(value=Int64(1),)]
     io = Arrow.tobuffer((; x=rows))
     @test_throws ArgumentError Arrow.append(io, (; x=[Day(3)]))
     @test Arrow.Table(take!(io)).x == rows
+    for x in Any[Base.UUID(1), Durations.Duration(1, 2, 3), v"1.2.3"]
+        T = typeof(x)
+        row = NamedTuple{fieldnames(T)}(ntuple(i -> getfield(x, i), fieldcount(T)))
+        io = Arrow.tobuffer((; x=[row]))
+        @test_throws ArgumentError Arrow.append(io, (; x=[x]))
+    end
 end
 
 @testset "a retained rewrite keeps the source's child names" begin

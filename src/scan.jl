@@ -1764,15 +1764,31 @@ struct _ScanContext
     lock::ReentrantLock
 end
 
-_ScanContext(views::_ViewContext, arrowtypes) =
-    _ScanContext(views, arrowtypes, ReentrantLock())
+function _ScanContext(views::_ViewContext, arrowtypes)
+    lock = ReentrantLock()
+    views = _ViewContext(views, _LabelContext(arrowtypes, lock))
+    return _ScanContext(views, arrowtypes, lock)
+end
 
 """
 One decoded batch column of a scan, in the public domain: the view a full
 read gives, or the materialized column.
 """
-function _scanbatchcolumn(f::AC.Field, d::AC.ArrayData, ctx::_ScanContext)
-    _viewable(f) && return _viewcolumn(f, AC.ArrayData[d], ctx.views)
+function _scanbatchcolumn(f::AC.Field, d::AC.ArrayData, ctx::_ScanContext; windowed=false)
+    views = ctx.views
+    viewable = _viewable(f)
+    if windowed && _hasarrowtypesextension(f)
+        # Only this batch is known to be needed. Share whole dictionary pools,
+        # but plan partial children locally (later rows can use other slots).
+        if viewable && f.type isa DictionaryType
+            _planpools!(views, _poolfield(f, f.type), (d.dictionary,))
+        else
+            views = _ViewContext(views, _LabelContext(ctx.arrowtypes, ctx.lock))
+            _planlabels!(views, f, d, nothing, Set{String}(); convert=viewable)
+            _convertlabels!(views)
+        end
+    end
+    viewable && return _viewcolumn(f, AC.ArrayData[d], views)
     return @lock ctx.lock _facadesinglecolumn(f, d, ctx.arrowtypes)
 end
 
@@ -1948,6 +1964,11 @@ function _runscan(
     kept = Vector{Any}(nothing, n)
     # A filter with a window composes it over the qualifying rows, in order.
     windowed = b.filter !== nothing && (b.limit !== nothing || b.offset > 0)
+    # Without a window every filter batch will be visited. Plan labelled
+    # filters together before workers intern any of their Symbols. A filter
+    # with a window must still stop fetching as soon as its limit is met.
+    planfilters = !windowed && any(i -> _hasarrowtypesextension(fields[i]), filteridx)
+    filterdata = planfilters ? Vector{Vector{Any}}(undef, n) : nothing
     skip = Ref(Int64(b.offset))
     take = Ref(b.limit === nothing ? Int64(-1) : Int64(b.limit))
     # Output columns of the fields `idxs` keep record `k`'s rows: a raw
@@ -1961,21 +1982,26 @@ function _runscan(
             d = cols[i]::ArrayData
             parts[c, k] =
                 raw[c] ? _rowsof(_rawbatchcolumn(fields[i], d, ctx.views.budget), rows) :
-                built === nothing ? _keptcolumn(fields[i], d, rows, ctx) :
-                _rowsof(built[i], rows)
+                # Batches of a labelled column take one type (`_keptlabels!`).
+                _hasarrowtypesextension(fields[i]) &&
+                (built === nothing || _viewable(fields[i])) ? d :
+                built !== nothing ? _rowsof(built[i], rows) :
+                _keptcolumn(fields[i], d, rows, ctx)
         end
         return nothing
     end
     function first!(k, states, tasks)
         r = records[k]
-        cols = _decoderecord!(Vector{Any}(nothing, nf), dec, r, firstidx, states, tasks)
+        cols =
+            planfilters ? filterdata[k] :
+            _decoderecord!(Vector{Any}(nothing, nf), dec, r, firstidx, states, tasks)
         built = nothing
         rows = if b.filter === nothing
             windows === nothing ? (1:_rowcount(r)) : windows[k]
         else
             built = Vector{Any}(nothing, nf)
             for i in filteridx
-                built[i] = _scanbatchcolumn(fields[i], cols[i], ctx)
+                built[i] = _scanbatchcolumn(fields[i], cols[i], ctx; windowed)
             end
             filtercols = AbstractVector[built[i] for i in filteridx]
             _matchingrows(b, filternames, filtercols, _rowcount(r), tasks)
@@ -2028,6 +2054,36 @@ function _runscan(
     else
         ks = windows === nothing ? collect(1:n) : [k for k = 1:n if !isempty(windows[k])]
         _fetch!(bodies, ks, firstmask)
+        if planfilters
+            _chargevector!(budget, Any, n * nf, "filter batch columns")
+            _eachrecord(ks, budget, ntasks) do k, states, tasks
+                filterdata[k] = _decoderecord!(
+                    Vector{Any}(nothing, nf),
+                    dec,
+                    records[k],
+                    filteridx,
+                    states,
+                    tasks,
+                )
+            end
+            new = Set{String}()
+            for i in filteridx
+                f = fields[i]
+                _hasarrowtypesextension(f) || continue
+                viewable = _viewable(f)
+                for k in ks
+                    _planlabels!(
+                        ctx.views,
+                        f,
+                        filterdata[k][i],
+                        nothing,
+                        new;
+                        convert=viewable,
+                    )
+                end
+            end
+            _convertlabels!(ctx.views)
+        end
         _eachrecord(first!, ks, budget, ntasks)
         if !isempty(restidx)
             ks = [k for k in ks if kept[k] !== nothing]
@@ -2035,6 +2091,10 @@ function _runscan(
             _eachrecord(rest!, ks, budget, ntasks)
         end
     end
+    # Defer labelled outputs until the filter/window has selected their
+    # rows in every batch. Filter columns themselves were already built.
+    any(i -> _hasarrowtypesextension(fields[i]), outidx) &&
+        _keptlabels!(parts, kept, b.columns, dec, records, ctx)
     columns = Vector{AbstractVector}(undef, length(outidx))
     for c in eachindex(outidx)
         ps = Any[p for p in view(parts, c, :) if p !== nothing]
@@ -2047,6 +2107,61 @@ function _runscan(
     end
     windowed && (skipped = Int(b.offset - skip[]))
     return columns, nrows, skipped
+end
+
+function _keptlabels!(parts, kept, columns, dec, records, ctx)
+    views = ctx.views
+    new = Set{String}()
+    for (c, bc) in enumerate(columns)
+        f = dec.fields[bc.index]
+        _hasarrowtypesextension(f) || continue
+        # A retained dictionary includes snapshots from batches with no
+        # selected rows. Their pools are already decoded, even when the
+        # index buffers were skipped. Count them in the same preflight.
+        if bc.type === nothing && f.type isa DictionaryType && _viewable(f)
+            vf = _poolfield(f, f.type)
+            for record in records
+                dict = _columndictionary(dec, record, bc.index)
+                dict === nothing || _planlabels!(views, vf, dict, nothing, new)
+            end
+            continue
+        end
+        convert = _viewable(f) || _labelled(f, views)
+        for k in eachindex(kept)
+            d = parts[c, k]
+            d isa AC.ArrayData || continue
+            live = nothing
+            if convert && length(kept[k]) != d.len
+                live = _livememory(d.len, views.budget)
+                live[kept[k]] .= true
+            end
+            _planlabels!(views, f, d, live, new; convert)
+        end
+    end
+    _convertlabels!(views)
+    for (c, bc) in enumerate(columns)
+        f = dec.fields[bc.index]
+        datas = AC.ArrayData[d for d in view(parts, c, :) if d isa AC.ArrayData]
+        isempty(datas) && continue
+        typed = _viewable(f) || _labelled(f, views)
+        T = typed ? _vieweltype(f, datas, views) : Any
+        colviews = typed ? _withuniontypes(views, f, datas) : views
+        for k in eachindex(kept)
+            d = parts[c, k]
+            d isa AC.ArrayData || continue
+            col = typed ? _viewcolumn(f, [d], colviews, T) : _scanbatchcolumn(f, d, ctx)
+            _chargeexact!(
+                views.budget,
+                _eltypeof(col),
+                length(kept[k]),
+                "selected labelled rows",
+            )
+            values = _rowsof(col, kept[k])
+            parts[c, k] =
+                typed && _eltypeof(values) !== T ? _typedvalues(T, values, views.budget) :
+                values
+        end
+    end
 end
 
 """
@@ -2091,6 +2206,8 @@ function _scantable(
             bc.type === nothing ||
                 (columns[i] = _uninferred(_applyoverride, bc.type, col, budget))
         end
+        _hasarrowtypesextension(f) &&
+            (columns[i] = _uninferred(_rowcolumn, columns[i], _keepspool(f), budget))
     end
     # A dictionary column keeps its category pool, as a full read does, so a
     # rewrite preserves category order (required when ordered).
@@ -2102,7 +2219,7 @@ function _scantable(
         dictionaries = _dictionariesof(dec, records, bc.index)
         pool = _retainedpool(f, dictionaries, ctx)
         pools[i] = pool
-        if nrows == 0 && !isempty(dictionaries) && _viewable(f)
+        if nrows == 0 && !isempty(dictionaries) && _viewable(f) && _keepspool(f)
             columns[i] = _emptydictcolumn(f.type, _eltypeof(columns[i]), pool, budget)
         end
     end
@@ -2133,8 +2250,35 @@ function _dictionariesof(dec::_Decoder, records, j::Int)
     return dictionaries
 end
 
-_retainedpool(f::AC.Field, dictionaries, ctx::_ScanContext) =
-    @lock ctx.lock _retainedpool(f, dictionaries, ctx.arrowtypes)
+# A scan may have kept no rows from a dictionary snapshot. Plan those
+# pools together before interning anything, reusing every one already built.
+function _planpools!(views, vf, dictionaries)
+    all(d -> haskey(views.labels.slots, (vf, d)), dictionaries) && return
+    new = Set{String}()
+    for dict in dictionaries
+        _planlabels!(views, vf, dict, nothing, new)
+    end
+    _convertlabels!(views)
+end
+
+function _retainedpool(f::AC.Field, dictionaries, ctx::_ScanContext)
+    if !isempty(dictionaries) && _hasarrowtypesextension(f) && _viewable(f)
+        views = ctx.views
+        vf = _poolfield(f, f.type)
+        _planpools!(views, vf, dictionaries)
+        T = _vieweltype(vf, dictionaries, views)
+        views = _withuniontypes(views, vf, dictionaries)
+        _chargevector!(
+            views.budget,
+            AbstractVector,
+            length(dictionaries),
+            "dictionary pools",
+        )
+        pools = AbstractVector[_dictpool(views, vf, d, T) for d in dictionaries]
+        return _mergecategorypools(pools; widen=true, budget=views.budget)
+    end
+    return _retainedpool(f, dictionaries, ctx.arrowtypes)
+end
 
 # The record bodies of a scan whose bytes are all in memory are readable.
 _fetch!(::Nothing, ks, mask, extra=NTuple{2,Int64}[]) = nothing

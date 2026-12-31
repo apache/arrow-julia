@@ -55,6 +55,11 @@ and `arrow.opaque` read as their storage, strings or bytes. Another extension na
 as its storage too, with one warning per name per process, unless a package defines a
 mapping for it ([Custom types](@ref)).
 
+Labels also apply inside rows. For example, a Struct with a `key` field
+labelled `JuliaLang.Symbol` reads as a named tuple with a `Symbol` key, and
+a list of UUIDs reads as `Arrow.ListValue{UUID}`. A label on the struct
+itself can supply a custom Julia row type.
+
 A decimal with a negative scale, or a scale above its precision, reads as it is stored:
 integers for Decimal32 and Decimal64, little-endian bytes for Decimal128 and Decimal256.
 A decimal value with more digits than its precision reads as stored, as pyarrow reads
@@ -265,6 +270,11 @@ column = Arrow.Table(take!(io)).size
 cat = categorical(column; levels=DataAPI.levels(column), ordered=isordered(column))
 (levels(cat), cat[1] < cat[2])
 ```
+
+A dictionary of `Symbol`s, or of other values that ArrowTypes.jl converts, reads as a
+`Vector` of the values without its encoding. Rows with one dictionary entry, or in one run
+of a run-end encoded column, share one value: changing a mutable value changes it in all of
+them.
 
 ## Custom types
 

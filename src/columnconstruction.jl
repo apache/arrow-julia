@@ -1041,6 +1041,19 @@ _maptypes(::Type{T}) where {T<:AbstractDict} = (keytype(T), valtype(T))
 _maptypes(::Type{T}) where {T<:AbstractVector} =
     eltype(T) isa DataType && eltype(T) <: Pair ? fieldtypes(eltype(T)) : (Any, Any)
 _maptypes(::Type) = (Any, Any)
+# Map rows read from different batches can have different key and value types.
+function _maptypes(::Type{R}, v::AbstractVector) where {R}
+    # Some types, such as `Dict{String}`, do not say both.
+    R <: AbstractDict && !(applicable(keytype, R) && applicable(valtype, R)) ||
+        return _maptypes(R)
+    K = V = Union{}
+    for x in v
+        x === missing && continue
+        K = Base.promote_typejoin(K, keytype(x))
+        V = Base.promote_typejoin(V, valtype(x))
+    end
+    return K === Union{} ? (Any, Any) : (K, V)
+end
 
 "The entries of `v`'s map rows back to back, as `_listoffsets` counted them."
 function _mapentries(name::String, ::Type{P}, v::AbstractVector, offsets) where {P}
@@ -1070,7 +1083,7 @@ function _mappart(spec, v::AbstractVector, context)
     name = _errname(context, _specname(spec))
     _checkrows(spec, v, Union{AbstractVector,AbstractDict}, "Pair vectors or dictionaries")
     R = Base.nonmissingtype(_eltypeof(v))
-    K, V = _maptypes(R)
+    K, V = _maptypes(R, v)
     offsets, validity, nc = _listoffsets(name, v, Int32, _pool(context))
     _checknulls(spec, nc)
     entries = _mapentries(name, Pair{K,V}, v, offsets)
@@ -1085,6 +1098,10 @@ function _mappart(spec, v::AbstractVector, context)
         )
     kf, kd =
         _constructpart(_entryspec(spec, 1, "key"), _ChildValues{KK,1}(entries); context)
+    if spec isa AC.Field && _sortdictrows!(spec, entries, v, offsets, kf, kd)
+        kf, kd =
+            _constructpart(_entryspec(spec, 1, "key"), _ChildValues{KK,1}(entries); context)
+    end
     vf, vd =
         _constructpart(_entryspec(spec, 2, "value"), _ChildValues{V,2}(entries); context)
     # Distinct keys that an ArrowTypes mapping stores alike would read back as
@@ -1138,6 +1155,23 @@ function _mapcolumn(spec, @nospecialize(v), offsets, validity, nc, nentries, kf,
         nullcount=nc,
     )
     return _nestedfield(spec, t, v, AC.Field[ef]), d
+end
+
+# A `Dict` has no order, so its entries take the key order that a retained map
+# declares. Returns whether any entry moved.
+function _sortdictrows!(f::AC.Field, entries, v, offsets, kf::AC.Field, kd::AC.ArrayData)
+    (f.type::AC.MapType).keyssorted || return false
+    moved = false
+    for (i, x) in enumerate(v)
+        x isa Dict || continue
+        slots = (Int(offsets[i]) + 1):Int(offsets[i + 1])
+        keys = [AC.getvalue(kf, kd, Int64(j)) for j in slots]
+        order = sortperm(keys; lt=(a, b) -> _writermapkeyisless(f, a, b))
+        issorted(order) && continue
+        entries[slots] = entries[slots][order]
+        moved = true
+    end
+    return moved
 end
 
 # A retained map that declares sorted keys gets rows sorted by stored key.
@@ -1248,10 +1282,11 @@ The child of a union that takes value `x`: its storage member's child by
 position when that child has the layout of a fresh column of `x`'s type,
 labels included; else the one child with that layout; else, for a lowered
 value, the one child whose storage domain holds it; else the one child of the
-same layout family (`_samefamily`); else 0.
+same layout family (`_samefamily`), first by its type and then by the nulls it
+holds; else 0.
 """
 function _unionroute(children, x, members, context)
-    probe = first(_constructpart("probe", typeof(x)[x]; context))
+    probe, data = _constructpart("probe", typeof(x)[x]; context)
     i = findfirst(M -> x isa M, members)
     i !== nothing &&
         i <= length(children) &&
@@ -1269,8 +1304,22 @@ function _unionroute(children, x, members, context)
         )
     isempty(matches) &&
         (matches = findall(c -> _unionfits(c, probe; exact=false), children))
+    # An element type can allow nulls that the value does not hold.
+    if isempty(matches)
+        probe = _observednulls(probe, data)
+        matches = findall(c -> _unionfits(c, probe; exact=false), children)
+    end
     return length(matches) == 1 ? only(matches) : 0
 end
+
+# Field `f` with only the parts nullable that hold a null in `d`.
+_observednulls(f::AC.Field, d::AC.ArrayData) = AC.Field(
+    f.name,
+    f.type;
+    nullable=f.nullable && d.nullcount != 0,
+    metadata=_fieldmetadata(f),
+    children=AC.Field[_observednulls(c, cd) for (c, cd) in zip(f.children, d.children)],
+)
 
 # A child takes a value whose fresh field has the child's layout (`exact`), or
 # the same layout at another width (a largelists or stringview source,
@@ -2698,6 +2747,8 @@ mutable struct _WriterContext
     # True while the values being rebuilt are already in their storage domain
     # (see `_constructlowered`); false for facade-materialized public rows.
     lowered::Bool
+    # Whether the values are the rows of a retained column that holds labels.
+    labelledrows::Bool
     column::String
     # Fresh strings and bytes write as utf8/binary views instead of offsets.
     stringview::Bool
@@ -2721,6 +2772,7 @@ function _WriterContext(
         IdDict{Type,Any}(),
         Type[],
         Base.IdSet{Any}(),
+        false,
         false,
         String(column),
         stringview,
@@ -3758,11 +3810,15 @@ function _runs(::Type{RT}, ::Type{E}, v::AbstractVector) where {RT,E}
 end
 # A run-end column read from Arrow keeps its runs: those over its rows, each cut
 # to them.
-function _runs(::Type{RT}, ::Type, v::RunEndEncoded) where {RT}
-    v.len == 0 && return RT[], v.values[1:0]
+function _runs(::Type{RT}, ::Type, v::RunEndEncoded{T}) where {RT,T}
+    v.len == 0 && return RT[], T[]
     lo = searchsortedfirst(v.runends, v.offset + 1)
     hi = searchsortedfirst(v.runends, v.offset + v.len)
-    return RT[min(v.runends[r], v.offset + v.len) - v.offset for r = lo:hi], v.values[lo:hi]
+    ends = RT[min(v.runends[r], v.offset + v.len) - v.offset for r = lo:hi]
+    # Converted run values can omit Missing in a batch with no nulls.
+    # Keep the column's declared type when inferring the new schema.
+    values = copyto!(Vector{T}(undef, length(ends)), 1, v.values, lo, length(ends))
+    return ends, values
 end
 
 # The runs of a tensor column keep the size and element type of all its rows.
@@ -3793,6 +3849,14 @@ Base.@nospecializeinfer function _retainedpartof(
     _holdsnull(f) &&
         _eltypeof(v) === Missing &&
         return _constructhiddenpart(f, length(v), context)
+    # A null under a null row widens its column's element type, but not the
+    # values that the rows hold.
+    T = _eltypeof(v)
+    context.labelledrows &&
+        !f.nullable &&
+        T >: Missing &&
+        !any(ismissing, v) &&
+        (v = _collectas(Base.nonmissingtype(T), v))
     _, target, _ = _arrowtypestarget(context.arrowtypes, f)
     if _lowersvalues(f, target, v, context)
         target === nothing || _checktarget(f, target, v)
@@ -3885,6 +3949,11 @@ _retaineddecimal(f::AC.Field, v::AbstractVector, ::_WriterContext) = _retainedde
 "One part under a retained field: the identity check, then the type's builder."
 function _constructretainedpart(f::AC.Field, v::AbstractVector, context::_WriterContext)
     t = f.type
+    # Nulls need no pool.
+    t isa AC.DictionaryType &&
+        _holdsnull(f) &&
+        all(ismissing, v) &&
+        return _constructhiddenpart(f, length(v), context)
     t isa AC.DictionaryType && throw(
         ArgumentError(
             "nested retained dictionary field $(f.name) cannot be reconstructed " *
@@ -4426,6 +4495,16 @@ function _constructcolumnparts(
     # A dictionary's pool outlives its batch, so it never takes reused buffers.
     context =
         _WriterContext(fieldname; stringview, largelists, pool=dictintent ? nothing : pool)
+    # The physical slots under null rows need not be valid values of a labelled
+    # field, so such a column writes the values of its rows, not its storage.
+    context.labelledrows = retained !== nothing && _hasarrowtypesextension(retained)
+    values isa Union{StructVector,ListVector,MapVector} &&
+        (
+            context.labelledrows ||
+            retained === nothing &&
+            _writerneedstype!(context, Base.nonmissingtype(_eltypeof(values)))
+        ) &&
+        (values = collect(values))
     # A ref-pool column written as its values still unwraps them.
     if refpool !== nothing
         values, hint = _uninferred(_refpoolvalues, values, refpool)::Tuple
