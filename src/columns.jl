@@ -1459,8 +1459,9 @@ struct _LabelContext
     arrowtypes::_ArrowTypesContext
     lock::ReentrantLock
     slots::Dict{Tuple{AC.Field,AC.ArrayData},_LabelSlots}
-    # Lists of non-nullable bytes below unions. Their rows hold `Any`: a vector
-    # or tuple of `UInt8` writes as binary, which another union child can hold.
+    # Lists of non-nullable bytes below unions. Their element type is
+    # `Union{Missing,UInt8}`: a vector or tuple of `UInt8` writes as binary, which
+    # another union child can hold.
     bytelists::Base.IdSet{AC.Field}
 end
 _LabelContext(arrowtypes, lock) = _LabelContext(
@@ -2094,7 +2095,9 @@ function _rowtype(f::AC.Field, ctx::_ViewContext, datas)
         V = _vieweltype(entries.children[2], _childdatas(entrydatas, 2), ctx)
         return MapValue{K,V}
     end
-    ctx.labels !== nothing && f in ctx.labels.bytelists && return ListValue{Any}
+    ctx.labels !== nothing &&
+        f in ctx.labels.bytelists &&
+        return ListValue{Union{Missing,UInt8}}
     E = _vieweltype(f.children[1], _childdatas(datas, 1), ctx)
     # A tuple of a non-concrete `E` (nullable values) is an abstract type:
     # every row would be boxed, with up to 2^N runtime types.

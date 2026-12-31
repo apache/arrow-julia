@@ -820,15 +820,35 @@ end
     end
 end
 
-@testset "a selection without byte lists writes a fresh column" begin
-    x = Union{UUID,Vector{Any},Vector{Vector{Any}}}[UUID(1), UUID(2)]
-    y = [(; a) for a in Union{Missing,UUID,Vector{Any}}[UUID(1), missing]]
-    for v in (x, y, convert(Vector{Union{UUID,Vector{Any}}}, x))
-        @test isequal(Arrow.Table(Arrow.tobuffer((; x=v))).x, v)
-    end
-    for bytes in (Any[0x01, 0x02], Any[])
-        v = Union{UUID,Vector{Any}}[UUID(1), bytes]
-        @test Arrow.Table(Arrow.tobuffer((; x=v))).x == v
+@testset "empty byte lists below a union write as a fresh column" begin
+    # `union<uuid, list<uint8 not null>>`; row 2 is an empty list.
+    kf, kd = Arrow._constructpart("k", [UUID(1), UUID(2)])
+    none, byte = AC.BufferSlice(), AC.IntType(8, false)
+    items = AC.ArrayData(byte, 2, [none, AC._databuffer([0x01, 0x02])]; nullcount=0)
+    list, buffers = AC.ListType(false), [none, AC._databuffer(Int32[0, 0, 2])]
+    ld = AC.ArrayData(list, 2, buffers; children=[items], nullcount=0)
+    children = [AC.Field("item", byte; nullable=false)]
+    lf = AC.Field("l", list; nullable=false, children)
+    ut, codes = AC.UnionType(AC.DenseMode, Int8[0, 1]), Int8[0, 1, 1, 0]
+    buffers = [AC._databuffer(codes), AC._databuffer(Int32[0, 0, 1, 1])]
+    ud = AC.ArrayData(ut, 4, buffers; children=[kd, ld], nullcount=0)
+    uf = AC.Field("x", ut; nullable=false, children=[kf, lf])
+    idf, idd = AC.fromjulia("i", [1, 2, 3, 4])
+    schema = AC.Schema([idf, uf])
+    batch = AC.RecordBatch(schema, [idd, ud], 4)
+    source = Arrow.writestream(schema, [batch])
+    x = Arrow.Table(source).x
+    @test isequal(x, [UUID(1), UInt8[], [0x01, 0x02], UUID(2)])
+    id = Arrow.col(:i)
+    for rows in (1:4, 1:2, 1:1, 2:2, 4:4)
+        lo, hi = Arrow.colcmp(>=, id, first(rows)), Arrow.colcmp(<=, id, last(rows))
+        filter = lo & hi
+        part = Arrow.Table(source; filter)
+        for t in (part, copy(part))
+            @test isequal(Arrow.Table(Arrow.tobuffer((; x=t.x))).x, x[rows])
+            parts = Tables.partitioner([Arrow.Table(source), t])
+            @test isequal(Arrow.Table(Arrow.tobuffer(parts)).x, vcat(x, x[rows]))
+        end
     end
 end
 

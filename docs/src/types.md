@@ -253,6 +253,8 @@ any depth. These restrictions apply to new columns.
 ## Dictionary columns
 
 A dictionary column reads as an [`Arrow.DictEncoded`](@ref) of its values' type.
+A dictionary of `Symbol`s, `UUID`s, or other values with an ArrowTypes.jl label reads as
+a column of the values instead.
 `DataAPI.refarray`, `DataAPI.refpool`, and `DataAPI.levels` expose the encoding without
 decoding it. `levels` follows the dictionary's order. `copy(column)` gives a
 `PooledArray` when Julia equality preserves distinct categories, and a `Vector`

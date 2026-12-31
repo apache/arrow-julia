@@ -1282,10 +1282,11 @@ The child of a union that takes value `x`: its storage member's child by
 position when that child has the layout of a fresh column of `x`'s type,
 labels included; else the one child with that layout; else, for a lowered
 value, the one child whose storage domain holds it; else the one child of the
-same layout family (`_samefamily`); else 0.
+same layout family (`_samefamily`), first by its type and then by the nulls it
+holds; else 0.
 """
 function _unionroute(children, x, members, context)
-    probe = first(_constructpart("probe", typeof(x)[x]; context))
+    probe, data = _constructpart("probe", typeof(x)[x]; context)
     i = findfirst(M -> x isa M, members)
     i !== nothing &&
         i <= length(children) &&
@@ -1303,8 +1304,22 @@ function _unionroute(children, x, members, context)
         )
     isempty(matches) &&
         (matches = findall(c -> _unionfits(c, probe; exact=false), children))
+    # An element type can allow nulls that the value does not hold.
+    if isempty(matches)
+        probe = _observednulls(probe, data)
+        matches = findall(c -> _unionfits(c, probe; exact=false), children)
+    end
     return length(matches) == 1 ? only(matches) : 0
 end
+
+# Field `f` with only the parts nullable that hold a null in `d`.
+_observednulls(f::AC.Field, d::AC.ArrayData) = AC.Field(
+    f.name,
+    f.type;
+    nullable=f.nullable && d.nullcount != 0,
+    metadata=_fieldmetadata(f),
+    children=AC.Field[_observednulls(c, cd) for (c, cd) in zip(f.children, d.children)],
+)
 
 # A child takes a value whose fresh field has the child's layout (`exact`), or
 # the same layout at another width (a largelists or stringview source,
@@ -2656,20 +2671,6 @@ function _writeruniontype(types)
     return uniontype
 end
 
-_hasanylist(T::Type) =
-    T isa Union ? any(_hasanylist, Base.uniontypes(T)) :
-    T <: AbstractVector ? eltype(T) === Any || _hasanylist(eltype(T)) :
-    T <: AbstractDict ? _hasanylist(valtype(T)) :
-    T <: Union{NamedTuple,Tuple} && isconcretetype(T) && any(_hasanylist, fieldtypes(T))
-
-# Values of a union member whose type leaves a list's element type open. Without
-# an element to infer that type from, they write as nulls or lists of nulls.
-function _untypedlists(v::Vector{T}) where {T}
-    isempty(v) && return Missing[]
-    T <: AbstractVector && all(isempty, v) && return [Missing[] for _ in v]
-    return v
-end
-
 "Construct a fresh dense Arrow Union from one concrete Julia Union element type."
 function _arrowtypesunioncolumn(name::String, v::AbstractVector; context)
     variants = _checkedwritervariants("Arrow Union column $name", _eltypeof(v))
@@ -2699,7 +2700,7 @@ function _arrowtypesunioncolumn(name::String, v::AbstractVector; context)
         # An abstract string member writes its values as Strings.
         values =
             variants[i] === AbstractString ? _missings_to(String, childvalues[i]) :
-            _hasanylist(variants[i]) ? _untypedlists(childvalues[i]) : childvalues[i]
+            childvalues[i]
         field, data = _constructpart(string(i - 1), values; context)
         push!(childfields, field)
         push!(childdata, data)
