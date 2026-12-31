@@ -3528,7 +3528,7 @@ _timed(f, args...; kwargs...) = @timed f(args...; kwargs...)
             msg((; mixed=Any[1, 1.0, "x", 'c', :s, 0x01, Int16(2), Int32(3), true])),
             "ArgumentError: column mixed holds values of more than 8 types",
         )
-        @test occursin("column m holds Matrix{Int64} values", msg((; m=[[1 2; 3 4]])))
+        @test occursin("column m holds Matrix{Symbol} values", msg((; m=[[:a :b]])))
         @test occursin("column a has no values to infer an Arrow type", msg((; a=Any[])))
         @test occursin(
             "column b holds BigInt values, which have no Arrow type",

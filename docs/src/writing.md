@@ -81,9 +81,11 @@ an `ArgumentError` that lists the valid ones; the Arrow 2.x keywords `alignment`
 
 ## Column types
 
-Each column's element type decides its Arrow type, at any depth: a `Vector{Date}` inside a
-list writes the type a `Date` column writes. [Type mapping](@ref) lists every type in both
-directions.
+[Type mapping](@ref) lists the Julia and Arrow types. Matrices and other non-vector
+arrays write as [fixed-shape tensors](@ref "Matrices and other arrays") only as a
+whole column, optionally under `Arrow.RunEndEncode`. Use one size and one native,
+unlabelled element type across batches and tables. Flatten nested arrays with `vec`.
+An array's own ArrowTypes mapping takes precedence at any depth.
 
 Strings must be valid UTF-8, as the format requires: a string that is not fails the write
 with an error naming its column and row. Write bytes that are not text as `Vector{UInt8}`
@@ -133,10 +135,13 @@ dictionary encoded when
 
 `dictencode=false` writes pooled and categorical columns, and dictionary columns read
 from Arrow, as plain values, for readers that refuse dictionaries such as DuckDB 1.5's
-`read_arrow`; an `Arrow.DictEncode` column stays encoded. A pooled column of `UUID`s, or
-one `dictencode` names, is written unencoded, because pyarrow cannot read a dictionary of
-`arrow.uuid` values; an `Arrow.DictEncode` of `UUID`s is an error that names the column.
-A dictionary of `UUID`s read from Arrow keeps its encoding unless `dictencode=false`.
+`read_arrow`. An `Arrow.DictEncode` column stays encoded.
+
+Columns of `UUID`s and [fixed-shape tensors](@ref "Matrices and other arrays") write
+unencoded even when pooled or selected by `dictencode`. Pyarrow cannot read a dictionary
+of `arrow.uuid` or `arrow.fixed_shape_tensor` values, so wrapping either column in
+`Arrow.DictEncode` is an error that names the column. An existing dictionary read from
+Arrow keeps its encoding unless `dictencode=false`.
 
 The first table fixes each column's encoding. Wrapping a later column in
 `Arrow.DictEncode` leaves a plain field plain. If the first table has no rows or

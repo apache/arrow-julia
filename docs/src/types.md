@@ -68,7 +68,7 @@ with an error naming the column.
 
 ## Julia to Arrow
 
-Each column's element type decides its Arrow type, at any depth. Values read back as the
+Each column's element type decides its Arrow type. Values read back as the
 same type unless the table says otherwise.
 
 | Julia element type | Arrow type | Reads back as |
@@ -95,6 +95,7 @@ same type unless the table says otherwise.
 | `PooledArray`, `CategoricalArray` | Dictionary of the pool's values; ordered if the array is | an `Arrow.DictEncoded` column |
 | [`Arrow.RunEndEncode`](@ref) | Run-end encoding of the values' type | an `Arrow.RunEndEncoded` column ([Run-end encoding](@ref)) |
 | `AbstractVector{T}` | List | `ListValue{T}` |
+| `AbstractArray{T,N}`, `N` other than 1, whole column of one size | `arrow.fixed_shape_tensor` | `Array{T,N}` |
 | `NTuple{N,T}` | FixedSizeList(N) | `NTuple{N,T}` |
 | other `Tuple`s | Struct with fields `1`, `2`, ..., labelled | the same type |
 | `NamedTuple` | Struct | `NamedTuple` |
@@ -119,7 +120,7 @@ Utf8 column, and two structs whose ArrowTypes.jl mappings give an `Int32` with n
 that have the same fields are the exception: they write a dense Union. A column of
 `Timestamp`s, `ZonedTimestamp`s, or `Decimal`s that mixes units, zones, or precisions is
 an error, since one Arrow column has one of each (`Durations.astimezone` gives a column
-one zone). A type with no Arrow type, such as `BigInt`, an `@enum`, or a `Matrix`, is an
+one zone). A type with no Arrow type, such as `BigInt` or an `@enum`, is an
 error that names the column; map it with [Custom types](@ref), or convert it first.
 
 ## Compound periods
@@ -227,6 +228,27 @@ nested.attrs
 Each level of a typed row nests one more type, and Julia compiles deep ones slowly. A
 column nested more than 8 levels deep therefore reads with untyped rows: lists as
 `Vector{Any}` and structs as `name => value` pairs.
+
+## Matrices and other arrays
+
+A whole column of matrices or other non-vector arrays of one size
+writes as `arrow.fixed_shape_tensor`. Vectors keep their usual representation.
+Rows and elements may be missing. Use one native element type without an ArrowTypes
+mapping or label, such as a number, `Bool`, string, date, time, `Second`, decimal,
+or `ZonedDateTime` in one zone. Convert mapped elements such as `Symbol`s first.
+Elements read as in a column of their own. Row-major storage without a permutation
+requires a copy on write and on read.
+
+```@example types
+io = IOBuffer()
+Arrow.write(io, (image=[[1 2 3; 4 5 6], [7 8 9; 10 11 12]],))
+Arrow.Table(take!(io)).image[2]
+```
+
+The first partition or table fixes the size. With no arrays, every dimension
+is zero. For nested arrays or varying sizes, write `vec(x)` and store the size
+separately. Array types with their own [mapping](@ref "Custom types") use it at
+any depth. These restrictions apply to new columns.
 
 ## Dictionary columns
 

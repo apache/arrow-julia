@@ -73,6 +73,11 @@ file format, written in place through the `IO` that `open` returns. The one-argu
 form curries:
 `table |> Arrow.write(sink)`.
 
+A whole column of same-size non-vector arrays writes as `arrow.fixed_shape_tensor`,
+also under `Arrow.RunEndEncode`. Use one native element type without a mapping
+or label and one time zone. Flatten nested arrays with `vec`. An array type's
+own ArrowTypes mapping takes precedence at any depth.
+
 Keywords:
 - `file`: `true` writes the random-access file format (`ARROW1` magic and
   footer), `false` the stream format. A path gets the file format and an `IO`
@@ -92,11 +97,12 @@ Keywords:
   other column, and a column name or a collection of names adds those.
   `false` writes pooled, categorical, and read dictionary columns as their
   values (DuckDB's `read_arrow` refuses dictionaries); `Arrow.DictEncode`
-  columns stay encoded. A pooled column of UUIDs, or one `dictencode` names,
-  is written unencoded, since pyarrow cannot read a dictionary of
-  `arrow.uuid` values; an `Arrow.DictEncode` of UUIDs is an error, and a
-  dictionary of UUIDs read from Arrow keeps its encoding unless
-  `dictencode=false`. [`Arrow.RunEndEncode`](@ref) takes precedence over `dictencode`.
+  columns stay encoded. UUID and fixed-shape tensor columns write unencoded
+  even when pooled or selected by `dictencode`. Pyarrow cannot read a dictionary
+  of `arrow.uuid` or `arrow.fixed_shape_tensor` values, so wrapping either column
+  in `Arrow.DictEncode` is an error. A dictionary read from Arrow keeps its
+  encoding unless `dictencode=false`. [`Arrow.RunEndEncode`](@ref) takes precedence
+  over `dictencode`.
 - `dictdeltas`: write the categories a dictionary gains in later partitions
   as delta dictionary batches (see [`Arrow.Writer`](@ref)).
 - `largelists`: declare 64-bit offsets (LargeUtf8, LargeBinary, LargeList).
@@ -570,6 +576,17 @@ Base.@nospecializeinfer function _writeparts!(w::Writer, @nospecialize(tbl))
     return nothing
 end
 
+# A column that dictencode leaves unencoded keeps its retained field, even
+# when the source has a schema but no record batches.
+function _encodecolumn(@nospecialize(col::AbstractVector), encoded, j)
+    encoded[j] &&
+    !(col isa Union{DictEncode,RunEndEncode}) &&
+    !_uninferred(_hasrefpool, col)::Bool || return col
+    _uninferred(_undictable, col)::Bool || return DictEncode(col)
+    encoded[j] = false
+    return col
+end
+
 function _writeempty!(w::Writer, @nospecialize(tbl), retained)
     sch = _uninferred(Tables.schema, tbl)
     (sch === nothing || sch.types === nothing) &&
@@ -577,8 +594,7 @@ function _writeempty!(w::Writer, @nospecialize(tbl), retained)
     names = collect(Symbol, sch.names)
     encoded = _dictencodeflags(names, w.dictencode)
     cols = AbstractVector[
-        encoded[j] ? DictEncode(Vector{T}()) : Vector{T}() for
-        (j, T) in enumerate(sch.types)
+        _encodecolumn(Vector{T}(), encoded, j) for (j, T) in enumerate(sch.types)
     ]
     return _writebatch!(
         w,
@@ -657,14 +673,27 @@ Base.@nospecializeinfer function _writepartition!(
     end
     encoded = _dictencodeflags(names, w.dictencode)
     for j in eachindex(columns)
-        col = columns[j]
-        encoded[j] &&
-            !(col isa Union{DictEncode,RunEndEncode}) &&
-            !_uninferred(_hasrefpool, col)::Bool &&
-            !_uuidvalues(col) &&
-            (col = DictEncode(col))
+        col = _encodecolumn(columns[j], encoded, j)
+        # A retained tensor can have a layout we only read (binary elements,
+        # for example). Its field already supplies the shape and element type.
+        T = Base.nonmissingtype(_eltypeof(col))
+        if retained !== nothing && !encoded[j] && T <: Array && !(T <: Vector)
+            columns[j] = col
+            continue
+        end
         # Inference from values sees the whole partition, not one batch.
-        columns[j] = _uninferred(_narrowcolumn, String(names[j]), col)
+        name = String(names[j])
+        if w.st !== nothing
+            f = (w.schema::AC.Schema).fields[j]
+            runs = f.type isa AC.RunEndEncodedType
+            if _tensorshape(runs ? f.children[2] : f) !== nothing
+                values = runs ? col.data : _dictsource(col)
+                data = _uninferred(_latertensor, name, values)
+                columns[j] = runs ? _uninferred(RunEndEncode, data) : data
+                continue
+            end
+        end
+        columns[j] = _uninferred(_narrowcolumn, name, col)
     end
     # The first partition's dictionaries hold all of its categories, so its
     # batches share one pool. A later partition re-indexes its dictionaries into
@@ -982,7 +1011,7 @@ end
 # A column whose element type no Arrow type holds (`Any`, `Real`) narrowed
 # from all its values, so every batch writes the same type.
 function _narrowcolumn(name::String, @nospecialize(col::AbstractVector))
-    T = eltype(col)
+    T = _eltypeof(col)
     anylists = T === Any || (T <: AbstractVector && eltype(T) === Any)
     # A dictionary column infers its abstract value type from its pool.
     col isa DictEncode && return anylists ? DictEncode(_narrowlists(col.data, name)) : col
@@ -990,14 +1019,32 @@ function _narrowcolumn(name::String, @nospecialize(col::AbstractVector))
         data = _uninferred(_narrowcolumn, name, col.data)
         return data === col.data ? col : _uninferred(RunEndEncode, data)
     end
-    anylists && (col = _narrowlists(col, name))
-    narrowed = _uninferred(
-        _narrowabstractcolumn,
-        name,
-        col,
-        _WriterContext(name),
-    )::Union{Nothing,AbstractVector}
+    context = _WriterContext(name)
+    if T === Any || Base.nonmissingtype(T) <: AbstractArray
+        data = _uninferred(_tensorcolumn, col, name, context)::AbstractVector
+        data === col || return data
+    end
+    anylists && (col = _uninferred(_narrowlists, col, name))
+    narrowed = _uninferred(_narrowabstractcolumn, name, col, context)
     return narrowed === nothing ? col : narrowed
+end
+
+# The rows of a later table's column for a tensor field. Its builder takes any
+# arrays of its shape, so it would take the contents of a mapped array.
+function _latertensor(name, col)
+    all(ismissing, col) && return fill(missing, length(col))
+    context = _WriterContext(name)
+    for x in col
+        x === missing && continue
+        T = typeof(x)
+        T <: AbstractArray && _unmapped(context, T) || throw(
+            ArgumentError(
+                "column $name holds $T values, but the schema has a tensor; convert " *
+                "the rows to arrays first",
+            ),
+        )
+    end
+    return col
 end
 
 """
@@ -1586,6 +1633,12 @@ end
 _rowview(@nospecialize(col::AbstractVector), r) = view(col, r)
 _rowview(col::DictEncode, r) = DictEncode(_rowslice(col.data, r .- (firstindex(col) - 1)))
 _rowview(col::RunEndEncode, r) = RunEndEncode(_rowview(col.data, r))
+_rowview(col::_TensorColumn, r) = _TensorColumn(
+    _rowview(col.data, (firstindex(col.data) - 1) .+ r),
+    col.shape,
+    col.elements,
+    col.zone,
+)
 # A record batch that is exactly one of a chained column's arrays (one batch it
 # was read from, say) is that array.
 function _rowview(@nospecialize(col::ChainedVector), r)
@@ -2083,6 +2136,11 @@ function _conformancemismatch(
     exact::Bool=false,
 )
     expected.name == actual.name || return "$path is named $(repr(actual.name))"
+    shapes = _tensorshape(expected), _tensorshape(actual)
+    all(!isnothing, shapes) &&
+        first(shapes[1]) != first(shapes[2]) &&
+        return "$path holds arrays of size $(first(shapes[2])), but the schema has " *
+               "arrays of size $(first(shapes[1]))"
     if !AC.typeequal(expected.type, actual.type)
         actual.type isa AC.NullType &&
             !_holdsnull(actual) &&

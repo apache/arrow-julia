@@ -60,8 +60,7 @@ iszonedtype(T::Type) = T === TimeZones.ZonedDateTime
 # One column carries one zone (the descriptor has one timezone slot), so
 # mixed zones refuse with a normalization hint. An empty or all-missing
 # column has no zone evidence and declares UTC.
-function zonednativepart(name::String, v::AbstractVector, T::Type)
-    T === TimeZones.ZonedDateTime || return nothing
+function zonedtype(name::String, v)
     zone = nothing
     for x in v
         x === missing && continue
@@ -80,10 +79,15 @@ function zonednativepart(name::String, v::AbstractVector, T::Type)
         end
     end
     tzname = zone === nothing ? "UTC" : String(TimeZones.name(zone))
+    return AC.TimestampType(AC.MILLISECOND, tzname)
+end
+
+function zonednativepart(name::String, v::AbstractVector, T::Type)
+    T === TimeZones.ZonedDateTime || return nothing
     return Arrow._constructtemporalpart(
         name,
         v,
-        AC.TimestampType(AC.MILLISECOND, tzname),
+        zonedtype(name, v),
         x -> Int64(Dates.value(Dates.DateTime(x, TimeZones.UTC)) - Dates.UNIXEPOCH),
     )
 end

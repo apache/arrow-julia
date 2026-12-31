@@ -3194,12 +3194,24 @@ function _tensorshape(f::AC.Field)
     perm = _jsonints(ext[2], "permutation")
     perm = perm === nothing ? collect(1:length(shape)) : perm .+ 1
     (
-        all(>=(0), shape) &&
         length(perm) == length(shape) &&
         isperm(perm) &&
-        prod(shape; init=1) == f.type.listsize
+        _tensorwidth(shape) == f.type.listsize
     ) || return nothing
     return (Tuple(shape), Tuple(perm))
+end
+
+# A fixed-size list has a signed 32-bit width. Check before multiplying:
+# even a product wider than the machine word can wrap to a valid width.
+function _tensorwidth(shape)
+    all(>=(0), shape) || return nothing
+    0 in shape && return 0
+    w = 1
+    for n in shape
+        n <= typemax(Int32) ÷ w || return nothing
+        w *= n
+    end
+    return w
 end
 
 # The integers of JSON array `key` in `json`, or nothing.
@@ -3229,6 +3241,7 @@ end
 function _tensornulls(child::AC.Field, d::AC.ArrayData, w::Int)
     c = d.children[1]
     _viewnulls(child, c) || return false
+    child.type isa AC.NullType && return true
     # Null elements under a null tensor are never read.
     rows, rowoff = _validitybits(d)
     elems, elemoff = _validitybits(c)
@@ -3275,14 +3288,18 @@ function _tensorrows(
     return out
 end
 
+_reversedims(a::AbstractArray) = permutedims(a, ndims(a):-1:1)
+# A zero-dimensional array is already in row-major order.
+_reversedims(a::AbstractArray{<:Any,0}) = a
+
 # Row-major storage: reverse the dimensions to reshape, then back.
 function _tensorvalue(flat, shape, perm)
     N = length(shape)
-    physical = permutedims(reshape(flat, reverse(shape)), N:-1:1)
+    physical = _reversedims(reshape(flat, reverse(shape)))
     return perm == Tuple(1:N) ? physical : permutedims(physical, perm)
 end
 
-# Tensor rows back to their row-major storage values, for a rewrite.
+# Tensor rows as their row-major storage values.
 function _tensorstorage(v::AbstractVector, (shape, perm), name)
     N = length(shape)
     logicalshape = map(i -> shape[i], perm)
@@ -3291,7 +3308,9 @@ function _tensorstorage(v::AbstractVector, (shape, perm), name)
         row === missing && return missing
         row isa AbstractArray && size(row) == logicalshape ||
             throw(ArgumentError("column $name requires tensor rows of size $logicalshape"))
+        Base.has_offset_axes(row) &&
+            (row = copyto!(similar(Array{eltype(row)}, logicalshape), row))
         physical = perm == Tuple(1:N) ? row : permutedims(row, inverse)
-        return vec(permutedims(physical, N:-1:1))
+        return vec(_reversedims(physical))
     end
 end
