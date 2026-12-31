@@ -554,15 +554,14 @@ function _checkrows(spec, v, ::Type{T}, what::String) where {T}
 end
 
 """
-Check that a retained list or fixed-size list `spec` gets no arrays that store
-their fields (`ArrowTypes.StructKind`): its builder would write their elements
-and drop the fields.
+Check that the rows of a list or fixed-size list column, some of an abstract
+type say, are no arrays that store their fields (`ArrowTypes.StructKind`): its
+builder would write their elements and drop the fields.
 """
 function _checklistrows(spec, @nospecialize(v::AbstractVector), context)
-    spec isa AC.Field || return nothing
     T = Base.nonmissingtype(_eltypeof(v))
     isconcretetype(T) && !_storesfields(context, T) && return nothing
-    return _uninferred(_checkarrayrows, v, _errname(context, spec.name), context)
+    return _uninferred(_checkarrayrows, v, _errname(context, _specname(spec)), context)
 end
 _storesfields(context, T::Type) =
     T <: AbstractArray && _writerkind!(context, T) isa ArrowTypes.StructKind
@@ -573,8 +572,8 @@ function _checkarrayrows(v, name, context)
         (x === missing || T === checked) && continue
         _storesfields(context, T) && throw(
             ArgumentError(
-                "column $name holds $T values, which store their fields, but the " *
-                "schema has a list; convert the rows to arrays first",
+                "column $name holds $T values, which store their fields, in a list " *
+                "column; convert the rows to one array type first",
             ),
         )
         checked = T

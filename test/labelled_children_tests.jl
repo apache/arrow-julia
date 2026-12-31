@@ -583,6 +583,12 @@ end
             @test_throws "does not conform to the existing schema" appended(first, later)
         end
     end
+    # A column declared as arrays of an abstract type is a list, new or appended.
+    x = AbstractVector{Int}[[0, 0], row]
+    @test_throws "which store their fields" Arrow.tobuffer((; x))
+    @test_throws "which store their fields" appended([[0, 0]], x[2:2])
+    @test Arrow.Table(Arrow.tobuffer((x=AbstractVector{Int}[[0, 0], 1:2],))).x ==
+          [[0, 0], [1, 2]]
     for x in ([row], M[row, missing], [(m=row,)], Tuple{M,Int}[(row, 1), (missing, 2)])
         y = Arrow.Table(take!(appended(x, x))).x
         @test isequal(y, [x; x])

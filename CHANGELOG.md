@@ -37,8 +37,9 @@
   registered types read as typed rows, and large columns of registered structs read
   within the default limits (#622).
 - Tuple columns with a nullable field, read from Arrow, write again.
-- Appending arrays that store their fields (`ArrowTypes.StructKind`) to a list column is
-  an error. It wrote their elements and dropped the fields.
+- Arrays that store their fields (`ArrowTypes.StructKind`), written to a list column of an
+  abstract type or appended to a list column, are an error. Their elements were written
+  and the fields dropped.
 - Tensor columns with Null elements read correctly, as do zero-dimensional tensors
   on Julia 1.10. Tensor tables can be rewritten even when a batch has only missing rows.
 - `dictencode` preserves the metadata of unencoded `UUID` columns read from Arrow,
