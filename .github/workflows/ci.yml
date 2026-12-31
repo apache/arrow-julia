@@ -18,12 +18,23 @@
 name: CI
 on:
   pull_request:
+  # A pull request's own run covers its branch. Pushes run CI only on main, so
+  # a push to a pull request's branch, here or on a fork, does not start a
+  # second full run. To run CI on a branch without a pull request, start this
+  # workflow by hand on the branch.
   push:
     branches:
-      - '**'
-      - '!dependabot/**'
+      - main
     tags:
       - '**'
+  workflow_dispatch:
+
+# A new push to a pull request replaces the run of the push before it. Every
+# other run is in a group of its own, so none of them is cancelled.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   license:
     name: Audit licenses
