@@ -733,6 +733,51 @@ end
     end
 end
 
+# Converts to an abstract vector type, which a list row's view already is.
+struct Scores
+    data::Vector{Int64}
+end
+ArrowTypes.ArrowType(::Type{Scores}) = Vector{Int64}
+ArrowTypes.toarrow(x::Scores) = x.data
+ArrowTypes.arrowname(::Type{Scores}) = :ScoresLabelledChildren
+ArrowTypes.JuliaType(::Val{:ScoresLabelledChildren}) = AbstractVector{Int64}
+
+@testset "copies own rows of an abstract type" begin
+    x = Union{Scores,Vector{Int64}}[[11, 12], Scores([3, 4])]
+    for batches in (1, 2)
+        io = IOBuffer()
+        Arrow.write(io, Tables.partitioner([(; x) for _ = 1:batches]))
+        bytes = take!(io)
+        full, kept = Arrow.Table(bytes), Arrow.Table(bytes; limit=1)
+        copies = [copy(full.x), DataFrames.DataFrame(full).x, copy(full).x]
+        head = copy(kept.x)
+        fill!(bytes, 0xff)
+        @test all(==(repeat([[11, 12], [3, 4]], batches)), copies)
+        @test head == [[11, 12]]
+    end
+end
+
+@testset "copied maps with sorted keys rewrite" begin
+    none, t = AC.BufferSlice(), AC.MapType(true)
+    names = ["k$i" for i = 10:40]
+    for (kf, kd) in
+        (labelled("key", Symbol, AC.fromjulia("key", names)...), AC.fromjulia("key", names))
+        ids = [UUID(i) for i = 1:31]
+        vf, vd = Arrow._constructpart("value", ids)
+        entries = AC.Field("entries", AC.StructType(); nullable=false, children=[kf, vf])
+        d = AC.ArrayData(AC.StructType(), 31, [none]; children=[kd, vd], nullcount=0)
+        field = AC.Field("x", t; nullable=false, children=[entries])
+        offsets = AC._databuffer(Int32[0, 29, 31])
+        d = AC.ArrayData(t, 2, [none, offsets]; children=[d], nullcount=0)
+        schema = AC.Schema([field])
+        read = Arrow.Table(Arrow.writestream(schema, [AC.RecordBatch(schema, [d], 2)]))
+        bytes = take!(Arrow.tobuffer(copy(read)))
+        @test Arrow.readstream(bytes).schema.fields[1].type == t
+        back = Arrow.Table(bytes)
+        @test [collect(row) for row in back.x] == [collect(row) for row in read.x]
+    end
+end
+
 @testset "tensors of times outside the selection" begin
     x = [missing, [Time(1) Time(2)]]
     bytes = take!(Arrow.tobuffer((; x, i=[1, 2])))

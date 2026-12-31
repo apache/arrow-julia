@@ -2319,7 +2319,7 @@ function _copyrows(::Type{T}, v) where {T}
 end
 Base.copy(v::ArrowVector{T}) where {T} = _copyrows(T, v)
 Base.copy(c::ChainedVector{T,<:ArrowVector}) where {T} =
-    _ownedtype(T) === T ? invoke(copy, Tuple{ChainedVector}, c) : _copyrows(T, c)
+    _needsowned(c) ? _copyrows(T, c) : invoke(copy, Tuple{ChainedVector}, c)
 
 # A labelled column's rows that are built once and stored in a `Vector`: the
 # values of a union, or the rows a filter or window keeps. Nested rows among
@@ -2331,14 +2331,16 @@ Base.size(v::RowVector) = size(v.rows)
 Base.@propagate_inbounds Base.getindex(v::RowVector, i::Int) = v.rows[i]
 
 _rowcolumn(col) = col
-_rowcolumn(col::Vector{T}) where {T} = _ownedtype(T) === T ? col : RowVector{T}(col)
+_rowcolumn(col::Vector{T}) where {T} = _needsowned(col) ? RowVector{T}(col) : col
 _rowcolumn(col::ChainedVector{T,Vector{T}}) where {T} =
-    _ownedtype(T) === T ? col :
-    ChainedVector(RowVector{T}[RowVector{T}(v) for v in col.arrays])
+    _needsowned(col) ? ChainedVector(RowVector{T}[RowVector{T}(v) for v in col.arrays]) :
+    col
 # Chunks of several column types.
 _rowcolumn(col::ChainedVector{T,AbstractVector{T}}) where {T} =
-    _ownedtype(T) === T ? col :
-    ChainedVector(ArrowVector{T}[_rowcolumn(v) for v in col.arrays])
+    _needsowned(col) ?
+    ChainedVector(
+        ArrowVector{T}[v isa ArrowVector ? v : RowVector{T}(v) for v in col.arrays],
+    ) : col
 
 # A single-argument concatenation copies the slots without requiring each
 # read-only chunk to copy into its own type or converting nested row views.

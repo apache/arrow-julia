@@ -3902,7 +3902,7 @@ end
     end
 end
 
-@testset "retained Map rejects keyssorted relabeling" begin
+@testset "retained Map keeps its declared key order" begin
     keyfield, keydata = ARROWTYPES_TEST_AC.fromjulia("key", Int32[1, 3])
     valuefield, valuedata = ARROWTYPES_TEST_AC.fromjulia("value", Int32[2, 4])
     structtype = ARROWTYPES_TEST_AC.StructType()
@@ -3945,19 +3945,9 @@ end
         for sourcekind in (:table, :stream), outputfile in (false, true)
             source =
                 sourcekind === :table ? Arrow.Table(inputbytes) : Arrow.Stream(inputbytes)
-            # A Dict's entries take its hash order: rows that come out sorted
-            # keep the declared order, and others are refused.
-            err = try
-                back = Arrow.Table(arrowtypes_test_bytes(source; file=outputfile))
-                @test back.value == expected
-                nothing
-            catch e
-                e
-            end
-            err === nothing || @test occursin(
-                "not sorted by its physical key storage",
-                sprint(showerror, err),
-            )
+            # A `Dict`'s entries take the declared key order.
+            back = Arrow.Table(arrowtypes_test_bytes(source; file=outputfile))
+            @test back.value == expected
         end
     end
 

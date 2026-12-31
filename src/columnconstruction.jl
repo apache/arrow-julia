@@ -1098,6 +1098,10 @@ function _mappart(spec, v::AbstractVector, context)
         )
     kf, kd =
         _constructpart(_entryspec(spec, 1, "key"), _ChildValues{KK,1}(entries); context)
+    if spec isa AC.Field && _sortdictrows!(spec, entries, v, offsets, kf, kd)
+        kf, kd =
+            _constructpart(_entryspec(spec, 1, "key"), _ChildValues{KK,1}(entries); context)
+    end
     vf, vd =
         _constructpart(_entryspec(spec, 2, "value"), _ChildValues{V,2}(entries); context)
     # Distinct keys that an ArrowTypes mapping stores alike would read back as
@@ -1151,6 +1155,23 @@ function _mapcolumn(spec, @nospecialize(v), offsets, validity, nc, nentries, kf,
         nullcount=nc,
     )
     return _nestedfield(spec, t, v, AC.Field[ef]), d
+end
+
+# A `Dict` has no order, so its entries take the key order that a retained map
+# declares. Returns whether any entry moved.
+function _sortdictrows!(f::AC.Field, entries, v, offsets, kf::AC.Field, kd::AC.ArrayData)
+    (f.type::AC.MapType).keyssorted || return false
+    moved = false
+    for (i, x) in enumerate(v)
+        x isa Dict || continue
+        slots = (Int(offsets[i]) + 1):Int(offsets[i + 1])
+        keys = [AC.getvalue(kf, kd, Int64(j)) for j in slots]
+        order = sortperm(keys; lt=(a, b) -> _writermapkeyisless(f, a, b))
+        issorted(order) && continue
+        entries[slots] = entries[slots][order]
+        moved = true
+    end
+    return moved
 end
 
 # A retained map that declares sorted keys gets rows sorted by stored key.
