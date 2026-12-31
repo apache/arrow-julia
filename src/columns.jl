@@ -2667,28 +2667,41 @@ function _tensorvalue(flat, shape, perm)
     return perm == Tuple(1:N) ? physical : permutedims(physical, perm)
 end
 
+# The timestamp builder stores the instant of a value from any zone, so rows for
+# a field with a zone must have that zone in all their elements.
+function _checktensorzones(v, timezone, name)
+    for row in v
+        row isa AbstractArray || continue
+        for x in row
+            zone = if x isa Durations.ZonedTimestamp
+                Durations.zonename(typeof(x))
+            elseif _zonedwritertype(typeof(x))
+                ext = Base.get_extension(@__MODULE__, :ArrowTimeZonesExt)
+                _uninferred(ext.zonename, x)::String
+            else
+                continue
+            end
+            zone == timezone || throw(
+                ArgumentError(
+                    "column $name requires tensor elements in $timezone, not $zone",
+                ),
+            )
+            # The element type of values as read names the zone of all of them.
+            isconcretetype(Base.nonmissingtype(eltype(row))) &&
+                x isa Durations.ZonedTimestamp &&
+                break
+        end
+    end
+    return nothing
+end
+
 # Tensor rows as their row-major storage values.
 function _tensorstorage(v::AbstractVector, (shape, perm), name, item)
     N = length(shape)
     logicalshape = map(i -> shape[i], perm)
     inverse = invperm(perm)
-    # A retained timestamp builder can store an instant from a different zone.
-    # A fresh column has already checked every zone. On read, the zone is
-    # part of the element type. One visible element identifies it in either case.
     if item isa AC.TimestampType && _timestampzone(item) !== nothing
-        for x in Iterators.flatten(skipmissing(v))
-            x === missing && continue
-            zone = if x isa Durations.ZonedTimestamp
-                Durations.zonename(typeof(x))
-            elseif _zonedwritertype(typeof(x))
-                ext = Base.get_extension(@__MODULE__, :ArrowTimeZonesExt)
-                (_uninferred(ext.zonedtype, name, (x,))::AC.TimestampType).timezone
-            end
-            zone == item.timezone || throw(
-                ArgumentError("column $name requires tensor elements in $(item.timezone)"),
-            )
-            break
-        end
+        _checktensorzones(v, item.timezone, name)
     end
     return map(v) do row
         row === missing && return missing

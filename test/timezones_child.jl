@@ -107,6 +107,10 @@ end
                 Arrow.Writer(io; batchsize) do w
                     Arrow.write(w, (ts=mark(nullable),))
                     Arrow.write(w, (ts=ts,))
+                    # Every element must have the column's zone, not only the first.
+                    for z in (mixed[2], ZonedTimestamp(mixed[2])), a in (z, missing, zs[1])
+                        @test_throws "America/Denver" Arrow.write(w, (ts=[Any[a z]],))
+                    end
                     @test_throws "column ts" Arrow.write(w, (ts=[fill(mixed[2], 1, 2)],))
                 end
                 table = Arrow.Table(take!(io))
