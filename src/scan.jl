@@ -2191,7 +2191,6 @@ function _scantable(
     sizehint!(precols, length(columns))
     for (i, bc) in enumerate(b.columns)
         f = fields[bc.index]
-        _hasarrowtypesextension(f) && (columns[i] = _uninferred(_rowcolumn, columns[i]))
         col = columns[i]
         if _periodoverride(bc, f)
             columns[i] =
@@ -2207,6 +2206,7 @@ function _scantable(
             bc.type === nothing ||
                 (columns[i] = _uninferred(_applyoverride, bc.type, col, budget))
         end
+        _hasarrowtypesextension(f) && (columns[i] = _uninferred(_rowcolumn, columns[i]))
     end
     # A dictionary column keeps its category pool, as a full read does, so a
     # rewrite preserves category order (required when ordered).

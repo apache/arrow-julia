@@ -757,6 +757,15 @@ ArrowTypes.JuliaType(::Val{:ScoresLabelledChildren}) = AbstractVector{Int64}
     end
 end
 
+@testset "copies own rows of a requested type" begin
+    x = Union{Symbol,Vector{Int64}}[[11, 12], :cat]
+    bytes = take!(Arrow.tobuffer((; x)))
+    t = Arrow.Table(bytes; select=[:x => AbstractVector{Int64}], limit=1)
+    copies = [copy(t.x), DataFrames.DataFrame(t).x, copy(t).x]
+    fill!(bytes, 0xff)
+    @test all(==([[11, 12]]), copies)
+end
+
 @testset "copied maps with sorted keys rewrite" begin
     none, t = AC.BufferSlice(), AC.MapType(true)
     names = ["k$i" for i = 10:40]
