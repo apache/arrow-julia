@@ -34,14 +34,6 @@ end
 Base.size(::FieldsArray) = (1, 2)
 Base.getindex(::FieldsArray, i::Int, j::Int) = j
 ArrowTypes.ArrowKind(::Type{FieldsArray}) = ArrowTypes.StructKind()
-struct OffsetFields <: AbstractMatrix{Int}
-    a::Int
-    b::Int
-end
-Base.size(::OffsetFields) = (1, 2)
-Base.axes(::OffsetFields) = (0:0, 1:2)
-Base.getindex(::OffsetFields, i::Int, j::Int) = j
-ArrowTypes.ArrowKind(::Type{OffsetFields}) = ArrowTypes.StructKind()
 
 @enum TensorFlag TensorOff TensorOn
 struct TensorElement
@@ -272,28 +264,6 @@ Base.getindex(::TensorMatrix{K}, i::Int, j::Int) where {K} = K + j
             t = Arrow.Table(bytesof(parts; batchsize))
             @test isequal(t.x, [missing, A, 2A])
             @test isequal(Arrow.Table(bytesof(t)).x, t.x)
-        end
-    end
-
-    @testset "mapped arrays inside rows are not tensor rows" begin
-        f, d = Arrow._constructcolumn(:m, Union{Missing,Matrix{Int}}[[0 0], missing])
-        for (name, wrap) in (("m", x -> (m=x,)), ("1", tuple))
-            child = AC.Field(name, f.type; f.nullable, f.children, f.metadata)
-            row = AC.Field("z", AC.StructType(); nullable=false, children=[child])
-            data = AC.ArrayData(row.type, 2, [AC.BufferSlice()]; children=[d], nullcount=0)
-            schema = AC.Schema([row])
-            bytes = Arrow.writestream(schema, [AC.RecordBatch(schema, [data], 2)])
-            append(z) = (io=IOBuffer(); write(io, bytes); Arrow.append(io, (; z)); io)
-            T(M) = typeof(wrap(zero(Int))) <: Tuple ? Tuple{M} : @NamedTuple{m::M}
-            for M in (OffsetFields, FieldsArray)
-                z = T(Union{Missing,M})[wrap(M(100, 200)), wrap(missing)]
-                @test_throws "does not conform to the existing schema" append(z)
-            end
-            z = T(Union{Missing,Matrix{Int}})[wrap([3 4]), wrap(missing)]
-            @test isequal(
-                [r[1] for r in Arrow.Table(take!(append(z))).z],
-                [[0 0], missing, [3 4], missing],
-            )
         end
     end
 

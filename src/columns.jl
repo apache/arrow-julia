@@ -1481,8 +1481,8 @@ _ViewContext(ctx::_ViewContext, budget) =
 _ViewContext(ctx::_ViewContext, labels::_LabelContext) =
     _ViewContext(ctx.stringtype, ctx.budget, ctx.pools, ctx.poolslock, labels)
 
-# The view column of a dictionary's values, built once per pool snapshot. The
-# build runs outside the lock; a concurrent duplicate is dropped.
+# The view column of a dictionary's values, built once per pool snapshot. An
+# unlabelled pool builds outside the lock; a concurrent duplicate is dropped.
 function _dictpool(
     ctx::_ViewContext,
     vf::AC.Field,
@@ -1549,7 +1549,7 @@ a list, fixed-size list, map, struct, or union of such layouts (as typed
 rows), with the values of labelled children converted first (see
 `_convertlabels!`). An ArrowTypes extension label on `f` itself keeps the
 materializing path unless it maps to no Julia type (see `_storagelabel`) or
-is a fixed-shape tensor. List views of nested values, structs with duplicate
+is a fixed-shape tensor or a dictionary, whose label describes its pool. List views of nested values, structs with duplicate
 or more than 64 field names, and layouts nested more than 8 deep also keep
 the materializing path.
 """
@@ -1750,12 +1750,13 @@ function _vieweltype(f::AC.Field, datas, ctx::_ViewContext)
     return nullable ? Union{Missing,B} : B
 end
 
-function _checktimes(f::AC.Field, t::AC.TimeType, d::AC.ArrayData, budget)
+function _checktimes(f::AC.Field, t::AC.TimeType, d::AC.ArrayData, budget, live)
     perday = _timeticksperday(t.unit)
     S = t.bits == 32 ? Int32 : Int64
     col = _primitive(Union{Missing,S}, S, Nothing, d, budget)
-    for x in col
+    for (i, x) in enumerate(col)
         (x === missing || 0 <= x < perday) && continue
+        live === nothing || live[i] || continue
         P = nameof(_unitperiod(t.unit))
         throw(
             ValidationError(
@@ -1804,7 +1805,7 @@ function _batchview(T::Type, f::AC.Field, d::AC.ArrayData, ctx::_ViewContext)
     t isa AC.BoolType && return _boolvector(T, d)
     t isa AC.DictionaryType && return _dictview(T, f, t, d, ctx)
     t isa AC.RunEndEncodedType && return _runendview(T, f, d, ctx)
-    t isa AC.TimeType && _checktimes(f, t, d, budget)
+    t isa AC.TimeType && _checktimes(f, t, d, budget, _livemask(f, d, ctx))
     S, C = _fixedstorage(t)
     return _primitive(T, S, C, d, budget)
 end
@@ -2137,6 +2138,16 @@ function Base.getindex(r::MapValue{K,V}, key) where {K,V}
     j = _mapentry(r, key)
     j === nothing && throw(KeyError(key))
     return _childvalue(V, r.values, j)
+end
+# A dictionary's `==` looks up each entry's key, which finds one of repeated ones.
+Base.:(==)(a::MapValue, b::MapValue) = _mapsequal(==, a, b)
+Base.isequal(a::MapValue, b::MapValue) = _mapsequal(isequal, a, b)
+function _mapsequal(eq::F, a::MapValue, b::MapValue) where {F}
+    a.len == b.len || return false
+    allunique(keys(a)) &&
+        allunique(keys(b)) &&
+        return invoke(eq, Tuple{AbstractDict,AbstractDict}, a, b)
+    return eq(keys(a), keys(b)) & eq(values(a), values(b))
 end
 Base.keys(r::MapValue{K}) where {K} = ListValue{K}(r.keys, r.offset, r.len)
 Base.values(r::MapValue{K,V}) where {K,V} = ListValue{V}(r.values, r.offset, r.len)
@@ -2592,6 +2603,9 @@ function _gathered(values::Vector{T}, take, budget) where {T}
 end
 _gathered(v::Primitive{T,S,Nothing}, take, budget) where {T,S} =
     _storeas(typeof(v), view(v, take), budget)
+# A label's Julia type can be a named tuple, list, or map.
+_gathered(v::AbstractVector{T}, take, budget) where {T} =
+    _storeas(_columntype(T), view(v, take), budget)
 _gathered(v::DataStrings.StringVector{E}, take, budget) where {E} =
     DataStrings.StringVector{E}(
         _gathered(v.payloads, take, budget),
@@ -2719,8 +2733,13 @@ function _labelledeltype(f::AC.Field, datas, ctx::_ViewContext)
     return Union{Missing,T}
 end
 
+# Whether `f` is or holds times of day, which not all stored values are.
+# (A dictionary's pool is checked whole, as it is shared by batches.)
+_holdstime(f::AC.Field) = f.type isa AC.TimeType || any(_holdstime, f.children)
+
 # Mark physical slots down to the first registered label. Below it the
 # storage belongs to its hook, but Symbol values still need preflighting.
+# Nested times are marked too, for `_checktimes`.
 function _planlabels!(
     ctx,
     f::AC.Field,
@@ -2730,7 +2749,7 @@ function _planlabels!(
     convert=true,
     nested=false,
 )
-    _hasarrowtypesextension(f) || return
+    nested || _hasarrowtypesextension(f) || return
     t = f.type
     if convert
         slots = ctx.labels.slots
@@ -2766,12 +2785,11 @@ function _planlabels!(
         return _planlabels!(ctx, _poolfield(f, t), dict, codes, new; convert, nested)
     end
     for (k, c) in enumerate(f.children)
-        _hasarrowtypesextension(c) || continue
+        # `_checktimes` skips the slots that no row holds.
+        _hasarrowtypesextension(c) || _holdstime(c) || continue
         t isa AC.RunEndEncodedType && k == 1 && continue
         mask = _livechild(t, d, k, live, ctx.budget)
         if t isa AC.MapType
-            _labelled(c, ctx) &&
-                throw(ValidationError("map $(f.name) has a labelled entries struct"))
             entries = d.children[k]
             if AC.nullcount(entries) > 0
                 for i = 1:entries.len
@@ -2780,6 +2798,8 @@ function _planlabels!(
                         throw(ValidationError("map $(f.name) contains a null entry"))
                 end
             end
+            # Rows hold the keys and values, whatever the entries' own label.
+            c = _withoutownextension(c)
         end
         _planlabels!(ctx, c, d.children[k], mask, new; convert, nested=true)
     end
@@ -2984,6 +3004,13 @@ function _liftleaves(f::AC.Field, d, rows, arrowtypes)
     stored = if f.type isa AC.IntervalType
         T = f.nullable || AC.nullcount(d) > 0 ? Union{Missing,Int32} : Int32
         _primitive(T, Int32, Nothing, d, budget)
+    elseif f.type isa AC.TimeType
+        # Only the selected rows must be times of day.
+        live = _livememory(Int(d.len), budget)
+        live[rows] .= true
+        _checktimes(f, f.type, d, budget, live)
+        T = f.nullable || AC.nullcount(d) > 0 ? Union{Missing,Dates.Time} : Dates.Time
+        _primitive(T, _fixedstorage(f.type)..., d, budget)
     else
         _viewcolumn(f, [d], _ViewContext(String, budget))
     end

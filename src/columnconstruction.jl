@@ -553,40 +553,8 @@ function _checkrows(spec, v, ::Type{T}, what::String) where {T}
     return nothing
 end
 
-"""
-Check that the rows of a list or fixed-size list column, some of an abstract
-type say, are no arrays that store their fields (`ArrowTypes.StructKind`): its
-builder would write their elements and drop the fields.
-"""
-function _checklistrows(spec, @nospecialize(v::AbstractVector), context)
-    T = Base.nonmissingtype(_eltypeof(v))
-    isconcretetype(T) && !_storesfields(context, T) && return nothing
-    return _uninferred(_checkarrayrows, v, _errname(context, _specname(spec)), context)
-end
-# (A type with an explicit storage type writes as that.)
-_storesfields(context, T::Type) =
-    T <: AbstractArray &&
-    _writerstoragetype!(context, T) === T &&
-    _writerkind!(context, T) isa ArrowTypes.StructKind
-function _checkarrayrows(v, name, context)
-    checked = Missing
-    for x in v
-        T = typeof(x)
-        (x === missing || T === checked) && continue
-        _storesfields(context, T) && throw(
-            ArgumentError(
-                "column $name holds $T values, which store their fields, in a list " *
-                "column; convert the rows to one array type first",
-            ),
-        )
-        checked = T
-    end
-    return nothing
-end
-
 function _listpart(spec, @nospecialize(v::AbstractVector), context)
     name = _errname(context, _specname(spec))
-    _checklistrows(spec, v, context)
     t = spec isa AC.Field ? spec.type : AC.ListType(_largelists(context))
     _checkrows(spec, v, AbstractVector, "vectors")
     offsets, validity, nc = _listoffsets(name, v, t.large ? Int64 : Int32, _pool(context))
@@ -832,38 +800,16 @@ function _rowchild(V::Type, v, spec, T::Type, hidden::Int, context)
     return _hiddenchild(f, V{Union{Missing,T}}(v), hidden, context)
 end
 
-# Whether rows of type `R` have the retained struct field `f`'s label. Tuples and
-# named tuples are also the rows of a label with no Julia type loaded.
-function _hasrowlabel(f::AC.Field, R::Type, context)
-    (f === context.unlabelled || R <: Union{NamedTuple,Tuple}) && return true
-    label = _writerextension!(context, R)
-    return _arrowtypesextension(f) ==
-           (label === nothing ? nothing : Tuple(last(kv) for kv in label))
-end
-
-# Only types written by their fields may match a retained struct by name.
-function _isstructrow(R::Type)
-    # `Tuple{Union{Missing,Int}}` is not a concrete type, but has its fields.
-    R <: Tuple && return R isa DataType && !Base.isvatuple(R)
-    isconcretetype(R) || return false
-    # Arrow 3.0.0 wrote CompoundPeriod as a struct with a periods list.
-    R <: Union{NamedTuple,Dates.CompoundPeriod} && return true
-    # The fresh writer handles native types and VersionNumber (Utf8) before
-    # ArrowTypes' default StructKind can expose their internal fields.
-    (R === VersionNumber || _arrowtypesnativetype(R)) && return false
-    return isstructtype(R) &&
-           ArrowTypes.ArrowType(R) === R &&
-           ArrowTypes.ArrowKind(R) isa ArrowTypes.StructKind
-end
-
 function _structpart(spec, v::AbstractVector, context)
     R = Base.nonmissingtype(_eltypeof(v))
     present = Bool[x !== missing for x in v]
     nc = count(!, present)
     _checknulls(spec, nc)
-    # Retained rows are of one struct type with the field's names, or untyped
-    # rows (ordered `Pair` vectors).
-    typed = !(spec isa AC.Field) || _isstructrow(R) && _hasrowlabel(spec, R, context)
+    # Older streams wrote CompoundPeriod as a struct with a periods list.
+    # Other scalar types must not match a struct by their internal field names.
+    typed =
+        !(spec isa AC.Field) ||
+        isconcretetype(R) && R <: Union{NamedTuple,Tuple,Dates.CompoundPeriod}
     if spec isa AC.Field
         typed ? _checkrownames(spec, R) : _validateretainedstructrows(spec, v)
     end
@@ -897,9 +843,6 @@ end
 # A struct column read from Arrow writes its children as stored, slots under
 # null rows included, so no child needs hiding.
 function _structpart(spec, @nospecialize(v::StructVector), context)
-    # All-null structs may have no stored child slots. Rebuild their
-    # placeholders using the same rules as a fresh column of missing rows.
-    !isempty(v) && any(isempty, v.children) && return _structpart(spec, collect(v), context)
     R = Base.nonmissingtype(_eltypeof(v))
     spec isa AC.Field && _checkrownames(spec, R)
     n = length(v)
@@ -936,7 +879,6 @@ A fixed-size list column of `N` values per row: `NTuple`s or vectors. A
 retained one's rows may be `Array`s of its tensor shape.
 """
 function _fixedlistpart(spec, v::AbstractVector, context, N::Int=0)
-    _checklistrows(spec, v, context)
     shape = spec isa AC.Field ? _tensorshape(spec) : nothing
     if shape !== nothing
         if all(ismissing, v)
@@ -1149,7 +1091,7 @@ function _mappart(spec, v::AbstractVector, context)
     # repeated keys of one row. Keys stored as themselves keep a row's
     # repeated keys, which Arrow maps (and `Arrow.MapValue` rows) allow.
     if _writerneedstype!(context, KK) || _arrowtypesextension(kf) !== nothing
-        _validatemapphysicalkeys(name, kf, kd, _ChildValues{KK,1}(entries), offsets)
+        _validatemapphysicalkeys(name, kf, kd, entries, offsets)
     end
     return _mapcolumn(spec, v, offsets, validity, nc, length(entries), kf, kd, vf, vd)
 end
@@ -1160,10 +1102,8 @@ function _mappart(spec, @nospecialize(v::MapVector), context)
     offsets, validity, nc = _listoffsets(name, v, Int32, _pool(context))
     _checknulls(spec, nc)
     lo, hi = GC.@preserve v Int(v.offsets[1]), Int(v.offsets[end])
-    keys = _childslice(v.keys, lo, hi)
-    kf, kd = _constructpart(_entryspec(spec, 1, "key"), keys; context)
-    _arrowtypesextension(kf) === nothing ||
-        _validatemapphysicalkeys(name, kf, kd, keys, offsets)
+    kf, kd =
+        _constructpart(_entryspec(spec, 1, "key"), _childslice(v.keys, lo, hi); context)
     vf, vd =
         _constructpart(_entryspec(spec, 2, "value"), _childslice(v.values, lo, hi); context)
     return _mapcolumn(spec, v, offsets, validity, nc, hi - lo, kf, kd, vf, vd)
@@ -2758,8 +2698,8 @@ mutable struct _WriterContext
     # True while the values being rebuilt are already in their storage domain
     # (see `_constructlowered`); false for facade-materialized public rows.
     lowered::Bool
-    # The field `_constructlowered` builds without its label, already checked.
-    unlabelled::Union{Nothing,AC.Field}
+    # Whether the values are the rows of a retained column that holds labels.
+    labelledrows::Bool
     column::String
     # Fresh strings and bytes write as utf8/binary views instead of offsets.
     stringview::Bool
@@ -2784,7 +2724,7 @@ function _WriterContext(
         Type[],
         Base.IdSet{Any}(),
         false,
-        nothing,
+        false,
         String(column),
         stringview,
         largelists,
@@ -3115,12 +3055,12 @@ Build `f` without its label over `storage`, values in its storage domain
 (`context.lowered`), and give the result `f`'s label and nullability back.
 """
 function _constructlowered(f::AC.Field, storage::AbstractVector, context::_WriterContext)
-    lowered, unlabelled = context.lowered, context.unlabelled
-    context.lowered, context.unlabelled = true, _withoutownextension(f)
+    lowered = context.lowered
+    context.lowered = true
     built, data = try
-        _constructpart(context.unlabelled, storage; context)
+        _constructpart(_withoutownextension(f), storage; context)
     finally
-        context.lowered, context.unlabelled = lowered, unlabelled
+        context.lowered = lowered
     end
     return _retainedfield(f; children=collect(AC.Field, built.children)), data
 end
@@ -3718,7 +3658,7 @@ function _validatemapphysicalkeys(
     name::String,
     keyfield::AC.Field,
     keydata::AC.ArrayData,
-    keys::AbstractVector,
+    entries,
     offsets,
 )
     for row = 1:(length(offsets) - 1)
@@ -3726,7 +3666,8 @@ function _validatemapphysicalkeys(
         for index = (Int(offsets[row]) + 1):Int(offsets[row + 1])
             key = _storedkey(keyfield, keydata, Int64(index))
             previous = get!(seen, key, index)
-            if previous != index && !_samecategory(keys[previous], keys[index])
+            if previous != index &&
+               !_samecategory(first(entries[previous]), first(entries[index]))
                 throw(
                     ArgumentError(
                         "column $name row $row has duplicate physical Map key storage",
@@ -3859,6 +3800,14 @@ Base.@nospecializeinfer function _retainedpartof(
     _holdsnull(f) &&
         _eltypeof(v) === Missing &&
         return _constructhiddenpart(f, length(v), context)
+    # A null under a null row widens its column's element type, but not the
+    # values that the rows hold.
+    T = _eltypeof(v)
+    context.labelledrows &&
+        !f.nullable &&
+        T >: Missing &&
+        !any(ismissing, v) &&
+        (v = _collectas(Base.nonmissingtype(T), v))
     _, target, _ = _arrowtypestarget(context.arrowtypes, f)
     if _lowersvalues(f, target, v, context)
         target === nothing || _checktarget(f, target, v)
@@ -4492,6 +4441,12 @@ function _constructcolumnparts(
     # A dictionary's pool outlives its batch, so it never takes reused buffers.
     context =
         _WriterContext(fieldname; stringview, largelists, pool=dictintent ? nothing : pool)
+    # The physical slots under null rows need not be valid values of a labelled
+    # field, so such a column writes the values of its rows, not its storage.
+    if _uninferred(_labelledrows, context, retained, _eltypeof(values))::Bool
+        values isa Union{StructVector,ListVector,MapVector} && (values = collect(values))
+        context.labelledrows = retained !== nothing
+    end
     # A ref-pool column written as its values still unwraps them.
     if refpool !== nothing
         values, hint = _uninferred(_refpoolvalues, values, refpool)::Tuple
@@ -4683,6 +4638,11 @@ function _dictcolumnparts(name, values, poolhint, retained, growable, ordered, c
         name,
     )::Tuple{AC.Field,AC.ArrayData}
 end
+
+# Whether a column's values hold a label: its field's, or a fresh column's own.
+_labelledrows(context, retained::AC.Field, ::Type) = _hasarrowtypesextension(retained)
+_labelledrows(context, ::Nothing, T::Type) =
+    _writerneedstype!(context, Base.nonmissingtype(T))
 
 "A non-dictionary column of `_constructcolumnparts`: its field and data."
 function _plaincolumnparts(fieldname, part, retained, context, runs::Bool)

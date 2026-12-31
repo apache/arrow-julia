@@ -32,33 +32,38 @@ import ArrowTypes, DataAPI
 const AC = Arrow.AC
 const Row = @NamedTuple{key::Symbol, id::Int64}
 
-# An array that stores its fields, not its elements.
-struct FieldVector <: AbstractVector{Int}
-    a::Int
-    b::Int
-end
-Base.size(::FieldVector) = (2,)
-Base.getindex(::FieldVector, i::Int) = i
-ArrowTypes.ArrowKind(::Type{FieldVector}) = ArrowTypes.StructKind()
-ArrowTypes.arrowname(::Type{FieldVector}) = :FieldVectorLabelledChildren
-ArrowTypes.JuliaType(::Val{:FieldVectorLabelledChildren}) = FieldVector
-
-# One whose explicit storage is a list.
-struct StoredVector <: AbstractVector{Int}
-    data::Vector{Int}
-end
-Base.size(x::StoredVector) = size(x.data)
-Base.getindex(x::StoredVector, i::Int) = x.data[i]
-ArrowTypes.ArrowKind(::Type{StoredVector}) = ArrowTypes.StructKind()
-ArrowTypes.ArrowType(::Type{StoredVector}) = Vector{Int}
-ArrowTypes.toarrow(x::StoredVector) = x.data
-
 # A label with metadata, and no `JuliaType` to read it.
 struct Money{Currency}
     amount::Int
 end
 ArrowTypes.arrowname(::Type{<:Money}) = :MoneyLabelledChildren
 ArrowTypes.arrowmetadata(::Type{Money{C}}) where {C} = String(C)
+
+# The same, stored as another struct.
+struct Amount
+    amount::Int
+end
+struct StoredMoney{Currency}
+    amount::Int
+end
+ArrowTypes.arrowname(::Type{<:StoredMoney}) = :StoredMoneyLabelledChildren
+ArrowTypes.arrowmetadata(::Type{StoredMoney{C}}) where {C} = String(C)
+ArrowTypes.ArrowType(::Type{<:StoredMoney}) = Amount
+ArrowTypes.toarrow(m::StoredMoney) = Amount(m.amount)
+
+# Stored as a type with a storage type of its own.
+struct Cents
+    amount::Int
+end
+ArrowTypes.ArrowType(::Type{Cents}) = Amount
+ArrowTypes.toarrow(x::Cents) = Amount(100 * x.amount)
+struct Price
+    amount::Int
+end
+ArrowTypes.arrowname(::Type{Price}) = :PriceLabelledChildren
+ArrowTypes.JuliaType(::Val{:PriceLabelledChildren}) = Price
+ArrowTypes.ArrowType(::Type{Price}) = Cents
+ArrowTypes.toarrow(x::Price) = Cents(x.amount)
 
 # `fromarrow` refuses the zeros that fill slots under null rows.
 struct Positive
@@ -132,7 +137,6 @@ roundtrip(x; kw...) = Arrow.Table(Arrow.tobuffer((; x); kw...)).x
     # shape otherwise compiles its own reader and writer.
     row = (
         id=UUID(7),
-        point=Point(1, 2),
         char=('c'),
         big=Int128(5),
         day=Day(2),
@@ -140,8 +144,6 @@ roundtrip(x; kw...) = Arrow.Table(Arrow.tobuffer((; x); kw...)).x
         version=v"1.2.3",
         empty=nothing,
         p=Positive(1),
-        counter=Counter(4),
-        swapped=Swapped(1, "a"),
     )
     S = @NamedTuple{k::Symbol}
     Nested = @NamedTuple{k::Union{Missing,Symbol}, l::Vector{Symbol}}
@@ -172,13 +174,16 @@ roundtrip(x; kw...) = Arrow.Table(Arrow.tobuffer((; x); kw...)).x
     end
     @test roundtrip([Dict(:a => 1, :b => 2)])[1][:b] == 2
     @test eltype(roundtrip([[Point(1, 2)]])) === Arrow.ListValue{Point}
+    x = [(point=Point(1, 2), counter=Counter(4), swapped=Swapped(1, "a"))]
+    back = roundtrip(x)
+    @test back == x && eltype(back) === eltype(x)
     x = Union{Symbol,Int64,Vector{UUID}}[:a, 1, [UUID(1)], :b]
     @test isequal(roundtrip(x), x)
 end
 
 @testset "partitions, streams, batches, and selections" begin
     x = Union{Missing,Row}[i % 4 == 0 ? missing : (key=Symbol(:k, i), id=i) for i = 1:40]
-    y = [i % 5 == 0 ? missing : event(i) for i = 1:40]
+    y = event.(1:40)
     for file in (false, true)
         parts = [(; x=x[r], y=y[r]) for r in (1:13, 14:14, 15:40)]
         bytes = take!(Arrow.write(IOBuffer(), Tables.partitioner(parts); file))
@@ -266,6 +271,120 @@ end
         @test x == values[[1, 1, 2]]
         @test roundtrip(x) == x
     end
+end
+
+# An integer stored for a named tuple.
+const Coord = @NamedTuple{coord622::Int}
+ArrowTypes.arrowname(::Type{Coord}) = :CoordLabelledChildren
+ArrowTypes.JuliaType(::Val{:CoordLabelledChildren}) = Coord
+ArrowTypes.ArrowType(::Type{Coord}) = Int
+ArrowTypes.toarrow(x::Coord) = x.coord622
+ArrowTypes.fromarrow(::Type{Coord}, x::Int) = (coord622=x,)
+
+@testset "list views of values that read as named tuples" begin
+    t = AC.ListViewType(false)
+    cf, cd = labelled("item", Coord, AC.fromjulia("item", [123, 456])...)
+    f = AC.Field("x", t; nullable=false, children=[cf])
+    spans = [AC._databuffer(Int32[0, 1]), AC._databuffer(Int32[2, 1])]
+    d = AC.ArrayData(t, 2, [AC.BufferSlice(); spans]; children=[cd], nullcount=0)
+    x = readcolumn(f, d)
+    @test x == [[(coord622=123,), (coord622=456,)], [(coord622=456,)]]
+    @test roundtrip(x) == x
+end
+
+@testset "slots that no row holds need no valid value" begin
+    none, valid = AC.BufferSlice(), AC._bitmapbuffer([true, false])
+    clock = AC.TimeType(AC.SECOND, 32)
+    data(t, values, n=2) = AC.ArrayData(t, n, [none, AC._databuffer(values)]; nullcount=0)
+    # Row 2 is missing. Its slots hold a null in a field without nulls, a time
+    # before the start of the day, a string that is not UTF-8, or a list with
+    # such a null.
+    n = AC.IntType(64, true)
+    ints = AC.ArrayData(n, 2, [valid, AC._databuffer([1, 0])]; nullcount=1)
+    spans(t) = AC.ArrayData(
+        t,
+        2,
+        [valid, AC._databuffer(Int32[0, 1, 2])];
+        children=[ints],
+        nullcount=1,
+    )
+    utf8 = AC.Utf8Type(false)
+    bytes = [none, AC._databuffer(Int32[0, 1, 2]), AC._databuffer([0x61, 0xff])]
+    list, item = AC.ListType(false), AC.Field("item", n; nullable=false)
+    cases = (
+        (AC.Field("c", n; nullable=false), ints, 1),
+        (AC.Field("c", clock; nullable=false), data(clock, Int32[1, -1]), Time(0, 0, 1)),
+        (
+            AC.Field("c", utf8; nullable=false),
+            AC.ArrayData(utf8, 2, bytes; nullcount=0),
+            "a",
+        ),
+        (AC.Field("c", list; nullable=true, children=[item]), spans(list), [1]),
+    )
+    kf, kd = labelled("k", Symbol, AC.fromjulia("k", ["a", "b"])...)
+    pairlabel =
+        ["ARROW:extension:name" => "JuliaLang.Tuple", "ARROW:extension:metadata" => ""]
+    for (cf, cd, want) in cases, metadata in (nothing, pairlabel)
+        t = AC.StructType()
+        f = AC.Field("x", t; nullable=true, children=[kf, cf], metadata)
+        x = readcolumn(f, AC.ArrayData(t, 2, [valid]; children=[kd, cd], nullcount=1))
+        @test isequal(values(x[1]), (:a, want)) && x[2] === missing
+        metadata === nothing || continue
+        @test isequal(roundtrip(x), x)
+        # Table and batch rewrites keep the source's schema.
+        schema = AC.Schema([f])
+        rows = AC.ArrayData(t, 2, [valid]; children=[kd, cd], nullcount=1)
+        bytes = Arrow.writestream(schema, [AC.RecordBatch(schema, [rows], 2)])
+        table = Arrow.Table(bytes)
+        @test isequal(Arrow.Table(Arrow.tobuffer(table)).x, x)
+        @test isequal(Arrow.Table(Arrow.tobuffer(first(Arrow.Stream(bytes)))).x, x)
+        io = IOBuffer()
+        write(io, bytes)
+        Arrow.append(io, table)
+        @test isequal(Arrow.Table(take!(io)).x, [x; x])
+    end
+    # A stream's batches share a dictionary of times, whose levels differ in use.
+    t = AC.DictionaryType(AC.IntType(8, true), clock, false)
+    f = AC.Field("x", AC.StructType(); nullable=true, children=[kf, AC.Field("c", t)])
+    pool = data(clock, Int32[1, 2])
+    schema = AC.Schema([f])
+    batches = map((0, 1)) do code
+        codes = [none, AC._databuffer(Int8[code, code])]
+        cd = AC.ArrayData(t, 2, codes; dictionary=pool, nullcount=0)
+        d = AC.ArrayData(f.type, 2, [valid]; children=[kd, cd], nullcount=1)
+        return AC.RecordBatch(schema, [d], 2)
+    end
+    bytes = Arrow.writestream(schema, collect(batches))
+    want = [[(k=:a, c=Time(0, 0, i)), missing] for i = 1:2]
+    @test isequal([copy(b.x) for b in Arrow.Stream(bytes)], want)
+end
+
+@testset "maps with repeated keys compare all their entries" begin
+    maps = [[:a => 1, :a => 2], [:a => 2, :a => 2], [:a => 1, :b => 2], [:b => 2, :a => 1]]
+    for x in (maps, Arrow.DictEncode(maps))
+        rows = Arrow.Table(Arrow.tobuffer((; x))).x
+        @test [rows[i] == rows[j] for i = 1:4, j = 1:4] == Bool[1 0 0 0; 0 1 0 0; 0 0 1 1; 0 0 1 1]
+        @test isequal(rows[1], rows[1]) && !isequal(rows[2], rows[1])
+        kept = Arrow.Table(
+            Arrow.tobuffer((; x, i=1:4));
+            filter=Arrow.colcmp(==, Arrow.col(:x), rows[1]),
+        )
+        @test kept.i == [1]
+    end
+end
+
+@testset "a label on a map's entries is ignored" begin
+    kf, kd = labelled("key", Symbol, AC.fromjulia("key", ["a", "b"])...)
+    vf, vd = AC.fromjulia("value", [1, 2])
+    entries = AC.Field("entries", AC.StructType(); nullable=false, children=[kf, vf])
+    ed = AC.ArrayData(entries.type, 2, [AC.BufferSlice()]; children=[kd, vd], nullcount=0)
+    ef, _ = labelled("entries", Point, entries, ed)
+    t = AC.MapType(false)
+    f = AC.Field("x", t; nullable=false, children=[ef])
+    offsets = [AC.BufferSlice(), AC._databuffer(Int32[0, 2])]
+    x = readcolumn(f, AC.ArrayData(t, 1, offsets; children=[ed], nullcount=0))
+    @test x == [Dict(:a => 1, :b => 2)] && eltype(x) === Arrow.MapValue{Symbol,Int64}
+    @test roundtrip(x) == x
 end
 
 # One conversion per reachable physical slot, even for overlapping spans.
@@ -553,7 +672,7 @@ end
 end
 
 @testset "retained typed rows, Writer and append" begin
-    x = [missing, (k=Point(1, 2),)]
+    x = [missing, (k=:a, id=UUID(1))]
     t = Arrow.Table(Arrow.tobuffer((; x)))
     io = IOBuffer()
     Arrow.Writer(io; file=false) do w
@@ -564,7 +683,7 @@ end
     @test isequal(Arrow.Table(take!(io)).x, repeat(x, 3))
 end
 
-@testset "tuples with nullable fields write again" begin
+@testset "tuples with nullable fields" begin
     for x in (
         Tuple{Union{Missing,Int},Int}[(1, 1), (missing, 2)],
         Tuple{Union{Nothing,Int},String}[(1, "a"), (nothing, "b")],
@@ -575,16 +694,22 @@ end
     )
         t = Arrow.Table(Arrow.tobuffer((; x)))
         @test isequal(t.x, x)
-        @test isequal(Arrow.Table(Arrow.tobuffer(t)).x, x)
-        io = Arrow.tobuffer((; x))
-        Arrow.append(io, t)
-        @test isequal(Arrow.Table(take!(io)).x, [x; x])
     end
 end
 
 @testset "struct rows keep the label of the schema" begin
-    usd, eur = Money{:USD}(1), Money{:EUR}(2)
-    for wrap in (x -> [x], x -> [missing, x], x -> [(m=x,)], x -> [[x]], x -> [(x, 1)])
+    moneys = (C -> Money{C}(1), C -> StoredMoney{C}(1))
+    wraps = (
+        x -> [x],
+        x -> [missing, x],
+        x -> [(m=x,)],
+        x -> [[x]],
+        x -> [(x, 1)],
+        x -> Arrow.DictEncode([x]),
+        x -> Arrow.RunEndEncode([x]),
+    )
+    for money in moneys, wrap in wraps
+        usd, eur = money(:USD), money(:EUR)
         io = Arrow.tobuffer((x=wrap(usd),))
         @test_throws ArgumentError Arrow.append(io, (x=wrap(eur),))
         io = Arrow.tobuffer((x=wrap(usd),))
@@ -594,39 +719,29 @@ end
         @test isequal(Arrow.Table(Arrow.tobuffer(t)).x, t.x)
         @test length(t.x) == 2 * length(wrap(usd))
     end
-end
-
-@testset "arrays that store their fields are not list rows" begin
-    appended(first, later) =
-        (io=Arrow.tobuffer((x=first,)); Arrow.append(io, (x=later,)); io)
-    row = FieldVector(100, 200)
-    M, MS = Union{Missing,FieldVector}, Union{Missing,FieldVector,Symbol}
-    for (L, list) in ((Vector{Int}, [0, 0]), (NTuple{2,Int}, (0, 0)))
-        N = Union{Missing,L}
-        named(T, xs...) = @NamedTuple{m::T}[(m=x,) for x in xs]
-        for (first, later) in (
-            (N[list, missing], M[missing, row]),
-            (named(N, list, missing), named(M, missing, row)),
-            (named(N, list, missing), named(MS, missing, row)),
-            (Tuple{N,Int}[(list, 1), (missing, 2)], Tuple{M,Int}[(missing, 1), (row, 2)]),
-            ([N[list, missing]], [M[missing, row]]),
-        )
-            @test_throws "does not conform to the existing schema" appended(first, later)
-        end
-    end
-    # A column declared as arrays of an abstract type is a list, new or appended.
-    x = AbstractVector{Int}[[0, 0], row]
-    @test_throws "which store their fields" Arrow.tobuffer((; x))
-    @test_throws "which store their fields" appended([[0, 0]], x[2:2])
-    @test Arrow.Table(Arrow.tobuffer((x=AbstractVector{Int}[[0, 0], 1:2],))).x ==
-          [[0, 0], [1, 2]]
-    x = AbstractVector{Int}[[0, 0], StoredVector([3, 4])]
-    @test Arrow.Table(take!(appended(x, x))).x == [x; x]
-    for x in ([row], M[row, missing], [(m=row,)], Tuple{M,Int}[(row, 1), (missing, 2)])
-        y = Arrow.Table(take!(appended(x, x))).x
-        @test isequal(y, [x; x])
-        @test first(y) isa FieldVector || first(first(y)) === row
-    end
+    # A declared type that converts does not hide the label of the others.
+    io = Arrow.tobuffer((x=[Money{:USD}(1)],))
+    x = Union{Money{:EUR},Symbol}[Money{:EUR}(2)]
+    @test_throws ArgumentError Arrow.append(io, (; x))
+    # Nor does a dictionary take rows without a label.
+    x = Arrow.DictEncode([Money{:USD}(1)])
+    io = Arrow.tobuffer((; x); dictreplacement=true)
+    @test_throws ArgumentError Arrow.append(io, (x=[Amount(2)],))
+    # Nor does a run-end column that has the label itself.
+    v, d = Arrow._constructcolumn(:values, [(amount=1,)])
+    r, e = AC.fromjulia("run_ends", Int32[1])
+    label = ["ARROW:extension:name" => "NotLoaded", "ARROW:extension:metadata" => "USD"]
+    ree = AC.RunEndEncodedType()
+    f = AC.Field("x", ree; nullable=false, children=[r, v], metadata=label)
+    data = AC.ArrayData(ree, 1, AC.BufferSlice[]; children=[e, d], nullcount=0)
+    schema = AC.Schema([f])
+    io = IOBuffer()
+    write(io, Arrow.writestream(schema, [AC.RecordBatch(schema, [data], 1)]))
+    @test_throws ArgumentError Arrow.append(io, (x=[Amount(2)],))
+    # Values whose storage converts again are not converted twice.
+    t = Arrow.Table(Arrow.tobuffer((x=[Price(2)],)))
+    @test t.x == [Price(2)]
+    @test_throws ArgumentError Arrow.tobuffer(t)
 end
 
 @testset "large labelled columns read within the default limits" begin

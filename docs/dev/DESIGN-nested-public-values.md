@@ -84,7 +84,7 @@ nested public values that mirrored it — is removed.
   Symbol values. Batches planned together share a mask per dictionary
   snapshot. A column's own dictionary keeps every level. A nested labelled
   dictionary keeps reachable levels in storage order and remaps its codes.
-  Then `_convertlabels!` converts each reachable slot once under the
+  Then `_convertlabels!` converts the reachable slots under the
   ArrowTypes cache lock. Parent columns can now build typed rows in
   parallel. Hidden slots repeat a live value or the child is empty when
   none exists. `_liftcolumn` converts supported fixed-width values,
