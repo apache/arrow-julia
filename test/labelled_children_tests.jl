@@ -852,6 +852,27 @@ end
     end
 end
 
+struct ByteCode
+    code::UInt8
+end
+ArrowTypes.ArrowType(::Type{ByteCode}) = UInt8
+ArrowTypes.toarrow(x::ByteCode) = x.code
+ArrowTypes.arrowname(::Type{ByteCode}) = :ByteCodeLabelledChildren
+ArrowTypes.JuliaType(::Val{:ByteCodeLabelledChildren}) = ByteCode
+
+@testset "values stored as bytes keep their type below a union" begin
+    codes = [ByteCode(0x01), ByteCode(0x02)]
+    for x in (
+        Union{Int,Vector{ByteCode}}[1, codes, ByteCode[]],
+        Union{Int,NTuple{2,ByteCode}}[1, Tuple(codes)],
+    )
+        t = Arrow.Table(Arrow.tobuffer((; x)))
+        for table in (t, copy(t), Arrow.Table(Arrow.tobuffer(t)))
+            @test isequal(collect(table.x), x)
+        end
+    end
+end
+
 @testset "copied maps with sorted keys rewrite" begin
     none, t = AC.BufferSlice(), AC.MapType(true)
     names = ["k$i" for i = 10:40]

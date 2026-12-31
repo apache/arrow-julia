@@ -2095,10 +2095,11 @@ function _rowtype(f::AC.Field, ctx::_ViewContext, datas)
         V = _vieweltype(entries.children[2], _childdatas(entrydatas, 2), ctx)
         return MapValue{K,V}
     end
-    ctx.labels !== nothing &&
+    E = _vieweltype(f.children[1], _childdatas(datas, 1), ctx)
+    E === UInt8 &&
+        ctx.labels !== nothing &&
         f in ctx.labels.bytelists &&
         return ListValue{Union{Missing,UInt8}}
-    E = _vieweltype(f.children[1], _childdatas(datas, 1), ctx)
     # A tuple of a non-concrete `E` (nullable values) is an abstract type:
     # every row would be boxed, with up to 2^N runtime types.
     t isa AC.FixedSizeListType &&

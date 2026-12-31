@@ -272,7 +272,9 @@ cat = categorical(column; levels=DataAPI.levels(column), ordered=isordered(colum
 ```
 
 A dictionary of `Symbol`s, or of other values with an ArrowTypes.jl label, reads as a
-`Vector` of the values without its encoding.
+`Vector` of the values without its encoding. Rows with one dictionary entry, or in one run
+of a run-end encoded column, share one value: changing a mutable value changes it in all of
+them.
 
 ## Custom types
 
