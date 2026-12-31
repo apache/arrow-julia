@@ -2656,6 +2656,20 @@ function _writeruniontype(types)
     return uniontype
 end
 
+_hasanylist(T::Type) =
+    T isa Union ? any(_hasanylist, Base.uniontypes(T)) :
+    T <: AbstractVector ? eltype(T) === Any || _hasanylist(eltype(T)) :
+    T <: AbstractDict ? _hasanylist(valtype(T)) :
+    T <: Union{NamedTuple,Tuple} && isconcretetype(T) && any(_hasanylist, fieldtypes(T))
+
+# Values of a union member whose type leaves a list's element type open. Without
+# an element to infer that type from, they write as nulls or lists of nulls.
+function _untypedlists(v::Vector{T}) where {T}
+    isempty(v) && return Missing[]
+    T <: AbstractVector && all(isempty, v) && return [Missing[] for _ in v]
+    return v
+end
+
 "Construct a fresh dense Arrow Union from one concrete Julia Union element type."
 function _arrowtypesunioncolumn(name::String, v::AbstractVector; context)
     variants = _checkedwritervariants("Arrow Union column $name", _eltypeof(v))
@@ -2685,7 +2699,7 @@ function _arrowtypesunioncolumn(name::String, v::AbstractVector; context)
         # An abstract string member writes its values as Strings.
         values =
             variants[i] === AbstractString ? _missings_to(String, childvalues[i]) :
-            childvalues[i]
+            _hasanylist(variants[i]) ? _untypedlists(childvalues[i]) : childvalues[i]
         field, data = _constructpart(string(i - 1), values; context)
         push!(childfields, field)
         push!(childdata, data)

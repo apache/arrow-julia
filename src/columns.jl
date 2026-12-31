@@ -2322,8 +2322,9 @@ Base.copy(c::ChainedVector{T,<:ArrowVector}) where {T} =
     _needsowned(c) ? _copyrows(T, c) : invoke(copy, Tuple{ChainedVector}, c)
 
 # A labelled column's rows that are built once and stored in a `Vector`: the
-# values of a union, or the rows a filter or window keeps. Nested rows among
-# them view their children, so the column copies as other columns do.
+# values of a union or dictionary column, or the rows a filter or window keeps.
+# Nested rows among them view their children, so the column copies as other
+# columns do.
 struct RowVector{T} <: ArrowVector{T}
     rows::Vector{T}
 end
@@ -2331,6 +2332,16 @@ Base.size(v::RowVector) = size(v.rows)
 Base.@propagate_inbounds Base.getindex(v::RowVector, i::Int) = v.rows[i]
 
 _rowcolumn(col) = col
+# A dictionary of converted values has no category pool to share: a type's
+# `isequal` can take different stored values for one category.
+_rowcolumn(col::DictEncoded{T}, budget) where {T} = _rowcolumn(_plainrows(col, budget))
+_rowcolumn(col::ChainedVector{T,<:DictEncoded}, budget) where {T} =
+    _rowcolumn(ChainedVector([_plainrows(v, budget) for v in col.arrays]))
+_rowcolumn(col, budget) = _rowcolumn(col)
+function _plainrows(col::DictEncoded{T}, budget) where {T}
+    _chargevector!(budget, T, length(col), "dictionary rows")
+    return T[v for v in col]
+end
 _rowcolumn(col::Vector{T}) where {T} = _needsowned(col) ? RowVector{T}(col) : col
 _rowcolumn(col::ChainedVector{T,Vector{T}}) where {T} =
     _needsowned(col) ? ChainedVector(RowVector{T}[RowVector{T}(v) for v in col.arrays]) :

@@ -766,6 +766,72 @@ end
     @test all(==([[11, 12]]), copies)
 end
 
+# Equality that ignores part of the value.
+struct Parity
+    id::Int64
+end
+Base.:(==)(a::Parity, b::Parity) = iseven(a.id) == iseven(b.id)
+Base.isequal(a::Parity, b::Parity) = a == b
+Base.hash(x::Parity, h::UInt) = hash(iseven(x.id), h)
+ArrowTypes.ArrowType(::Type{Parity}) = Int64
+ArrowTypes.toarrow(x::Parity) = x.id
+ArrowTypes.arrowname(::Type{Parity}) = :ParityLabelledChildren
+ArrowTypes.JuliaType(::Val{:ParityLabelledChildren}) = Parity
+
+struct AnyCase
+    name::String
+end
+Base.:(==)(a::AnyCase, b::AnyCase) = lowercase(a.name) == lowercase(b.name)
+Base.isequal(a::AnyCase, b::AnyCase) = a == b
+Base.hash(x::AnyCase, h::UInt) = hash(lowercase(x.name), h)
+ArrowTypes.ArrowType(::Type{AnyCase}) = String
+ArrowTypes.toarrow(x::AnyCase) = x.name
+ArrowTypes.arrowname(::Type{AnyCase}) = :AnyCaseLabelledChildren
+ArrowTypes.JuliaType(::Val{:AnyCaseLabelledChildren}) = AnyCase
+
+@testset "dictionary values that compare equal stay apart" begin
+    for x in (Parity.([1, 3, 2, 4]), AnyCase.(["a", "A", "b", "B"]))
+        stored(col) = ArrowTypes.toarrow.(col)
+        encoded(x) = Arrow.Table(Arrow.tobuffer((; x=Arrow.DictEncode(x))))
+        t = encoded(x)
+        for col in (t.x, copy(t.x), copy(t).x, DataFrames.DataFrame(t).x, t.x[1:4])
+            @test stored(col) == stored(x)
+        end
+        rows = copy(encoded([(; v) for v in x]).x)
+        @test stored([row.v for row in rows]) == stored(x)
+        parts = [encoded(x[1:2]), encoded(x[3:4]), encoded(x[2:-1:1])]
+        both = Arrow.Table(Arrow.tobuffer(Tables.partitioner(parts))).x
+        @test stored(both) == stored(x[[1, 2, 3, 4, 2, 1]])
+        mktempdir() do dir
+            path = joinpath(dir, "x.arrows")
+            Arrow.write(path, (; x=Arrow.DictEncode(x[1:2])); file=false)
+            Arrow.append(path, encoded(x[3:4]))
+            @test stored(copy(Arrow.Table(path)).x) == stored(x)
+        end
+    end
+end
+
+@testset "tables with different dictionaries write to one file" begin
+    names = [:a, :b, :c, :d]
+    for x in (names, [(; v) for v in names], [[v] for v in names])
+        encoded(x) = Arrow.Table(Arrow.tobuffer((; x=Arrow.DictEncode(x))))
+        parts = [encoded(x[1:2]), encoded(x[3:4])]
+        @test Arrow.Table(Arrow.tobuffer(Tables.partitioner(parts))).x == x
+    end
+end
+
+@testset "a selection without byte lists writes a fresh column" begin
+    x = Union{UUID,Vector{Any},Vector{Vector{Any}}}[UUID(1), UUID(2)]
+    y = [(; a) for a in Union{Missing,UUID,Vector{Any}}[UUID(1), missing]]
+    for v in (x, y, convert(Vector{Union{UUID,Vector{Any}}}, x))
+        @test isequal(Arrow.Table(Arrow.tobuffer((; x=v))).x, v)
+    end
+    for bytes in (Any[0x01, 0x02], Any[])
+        v = Union{UUID,Vector{Any}}[UUID(1), bytes]
+        @test Arrow.Table(Arrow.tobuffer((; x=v))).x == v
+    end
+end
+
 @testset "copied maps with sorted keys rewrite" begin
     none, t = AC.BufferSlice(), AC.MapType(true)
     names = ["k$i" for i = 10:40]
@@ -1051,18 +1117,17 @@ end
         empty!(seen)
         t = Arrow.Table(bytes; ntasks=2, kw...)
         @test isempty(t.x)
-        @test DataAPI.levels(t.x) == Counted.([1, 3, 4])
         @test seen == [1, 3, 4]
     end
 end
 
-@testset "labelled dictionaries keep unused levels" begin
+@testset "labelled dictionaries rewrite their unused levels" begin
     nlevels(bytes) = Int(Arrow.readstream(bytes).batches[1].columns[1].dictionary.len)
     for pool in ([:a, :b, :c], [(k=:a,), (k=:b,), (k=:c,)])
         bytes = take!(Arrow.tobuffer((; x=PooledArray(pool)[1:2])))
         for kw in ((;), (; limit=1), (; limit=0))
             t = Arrow.Table(bytes; kw...)
-            @test DataAPI.levels(t.x) == pool
+            @test t.x == pool[1:length(t.x)]
             @test nlevels(take!(Arrow.tobuffer(t))) == 3
         end
     end

@@ -2206,7 +2206,8 @@ function _scantable(
             bc.type === nothing ||
                 (columns[i] = _uninferred(_applyoverride, bc.type, col, budget))
         end
-        _hasarrowtypesextension(f) && (columns[i] = _uninferred(_rowcolumn, columns[i]))
+        _hasarrowtypesextension(f) &&
+            (columns[i] = _uninferred(_rowcolumn, columns[i], budget))
     end
     # A dictionary column keeps its category pool, as a full read does, so a
     # rewrite preserves category order (required when ordered).
@@ -2218,8 +2219,11 @@ function _scantable(
         dictionaries = _dictionariesof(dec, records, bc.index)
         pool = _retainedpool(f, dictionaries, ctx)
         pools[i] = pool
-        if nrows == 0 && !isempty(dictionaries) && _viewable(f)
-            columns[i] = _emptydictcolumn(f, _eltypeof(columns[i]), pool, budget)
+        if nrows == 0 &&
+           !isempty(dictionaries) &&
+           _viewable(f) &&
+           !_hasarrowtypesextension(f)
+            columns[i] = _emptydictcolumn(f.type, _eltypeof(columns[i]), pool, budget)
         end
     end
     names = Symbol[c.name for c in b.columns]
@@ -2227,18 +2231,10 @@ function _scantable(
     return _table(names, columns, bound, closed, nrows, pools, budget), skipped
 end
 
-function _emptydictcolumn(f::AC.Field, T::Type, pool::AbstractVector, budget)
+function _emptydictcolumn(t::DictionaryType, T::Type, pool::AbstractVector, budget)
     P = _eltypeof(pool)
     E = Missing <: P ? Union{Missing,T} : T
-    if !(P <: E)
-        if _hasarrowtypesextension(f)
-            # A pool's rows can hold nulls that the schema does not declare.
-            E = Missing <: E ? Union{Missing,P} : P
-        else
-            pool = _typedvalues(E, pool, budget)
-        end
-    end
-    t = f.type::DictionaryType
+    P <: E || (pool = _typedvalues(E, pool, budget))
     R = AC.juliatype(t.indextype)
     indices = R[]
     return DictEncoded{E,R,typeof(pool),typeof(indices)}(indices, pool, t.ordered)
