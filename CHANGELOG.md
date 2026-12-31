@@ -33,6 +33,7 @@
 - Named tuples, tuples, lists, and dictionaries that hold `Symbol`s, `UUID`s, or other
   registered types read as typed rows, and large columns of registered structs read
   within the default limits (#622).
+- Tuple columns with a nullable field, read from Arrow, write again.
 
 ## 3.0.0 - Unreleased
 

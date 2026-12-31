@@ -801,9 +801,11 @@ end
 
 # Only types written by their fields may match a retained struct by name.
 function _isstructrow(R::Type)
+    # `Tuple{Union{Missing,Int}}` is not a concrete type, but has its fields.
+    R <: Tuple && return R isa DataType && !Base.isvatuple(R)
     isconcretetype(R) || return false
     # Arrow 3.0.0 wrote CompoundPeriod as a struct with a periods list.
-    R <: Union{NamedTuple,Tuple,Dates.CompoundPeriod} && return true
+    R <: Union{NamedTuple,Dates.CompoundPeriod} && return true
     # The fresh writer handles native types and VersionNumber (Utf8) before
     # ArrowTypes' default StructKind can expose their internal fields.
     (R === VersionNumber || _arrowtypesnativetype(R)) && return false
@@ -3650,11 +3652,15 @@ function _runs(::Type{RT}, ::Type{E}, v::AbstractVector) where {RT,E}
 end
 # A run-end column read from Arrow keeps its runs: those over its rows, each cut
 # to them.
-function _runs(::Type{RT}, ::Type, v::RunEndEncoded) where {RT}
-    v.len == 0 && return RT[], v.values[1:0]
+function _runs(::Type{RT}, ::Type, v::RunEndEncoded{T}) where {RT,T}
+    v.len == 0 && return RT[], T[]
     lo = searchsortedfirst(v.runends, v.offset + 1)
     hi = searchsortedfirst(v.runends, v.offset + v.len)
-    return RT[min(v.runends[r], v.offset + v.len) - v.offset for r = lo:hi], v.values[lo:hi]
+    ends = RT[min(v.runends[r], v.offset + v.len) - v.offset for r = lo:hi]
+    # Converted run values can omit Missing in a batch with no nulls.
+    # Keep the column's declared type when inferring the new schema.
+    values = copyto!(Vector{T}(undef, length(ends)), 1, v.values, lo, length(ends))
+    return ends, values
 end
 
 "Construct one part under a retained Field: descriptor, nullability, metadata."

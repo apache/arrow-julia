@@ -515,6 +515,13 @@ end
         @test isequal(column, x)
         @test eltype(column) === eltype(x)
     end
+
+    # The first batch's converted values can be plain Symbols even though
+    # the column admits missing in a later batch.
+    encode(v) = Arrow.Table(Arrow.tobuffer((x=Arrow.RunEndEncode(v),); batchsize=2)).x
+    x = [:a, :a, missing]
+    @test eltype(encode(encode(x[1:2]))) === eltype(x)
+    @test isequal(encode(encode(x)), x)
 end
 
 @testset "retained typed rows, Writer and append" begin
@@ -527,6 +534,24 @@ end
     end
     Arrow.append(io, t)
     @test isequal(Arrow.Table(take!(io)).x, repeat(x, 3))
+end
+
+@testset "tuples with nullable fields write again" begin
+    for x in (
+        Tuple{Union{Missing,Int},Int}[(1, 1), (missing, 2)],
+        Tuple{Union{Nothing,Int},String}[(1, "a"), (nothing, "b")],
+        Tuple{Union{Missing,Symbol},Int}[(:a, 1), (missing, 2)],
+        Union{Missing,Tuple{Union{Missing,Symbol},Int}}[(:a, 1), missing, (missing, 2)],
+        [Tuple{Union{Missing,Symbol},Int}[(:a, 1), (missing, 2)]],
+        @NamedTuple{k::Tuple{Union{Missing,Symbol},Int}}[(k=(:a, 1),), (k=(missing, 2),)],
+    )
+        t = Arrow.Table(Arrow.tobuffer((; x)))
+        @test isequal(t.x, x)
+        @test isequal(Arrow.Table(Arrow.tobuffer(t)).x, x)
+        io = Arrow.tobuffer((; x))
+        Arrow.append(io, t)
+        @test isequal(Arrow.Table(take!(io)).x, [x; x])
+    end
 end
 
 @testset "large labelled columns read within the default limits" begin
